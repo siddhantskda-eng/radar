@@ -1,0 +1,14 @@
+{% extends "_layout.html" %}
+{% from "_macros.html" import event_block, footer_block %}
+{% block label %}Instant alert{% if c.test %} (test){% endif %}{% endblock %}
+{% block preheader %}{{ c.events[0].reason or c.events[0].title }}{% endblock %}
+{% block body %}
+{% if c.test %}
+<p style="margin:0 0 12px 0;padding:8px 10px;background:#FEF3C7;color:#92400E;font-size:13px;">This is a test alert. It does not change what you receive.</p>
+{% endif %}
+{% for e in c.events %}{{ event_block(e) }}{% endfor %}
+{% if c.cap_notice %}
+<p style="margin:16px 0 0 0;font-size:13px;color:#6B7280;">{{ c.cap_notice }}</p>
+{% endif %}
+{% endblock %}
+{% block footer %}{{ footer_block(c.footer) }}{% endblock %}

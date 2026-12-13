@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from urllib.parse import urlsplit
@@ -19,7 +20,10 @@ from radar.db.models import (
     EmailEvent,
     EmailSend,
     Event,
+    EventSource,
+    Feedback,
     FeedItem,
+    Mute,
     Recipient,
     Source,
 )
@@ -27,7 +31,10 @@ from radar.db.types import utcnow
 from radar.enums import (
     ChangeOutcome,
     CompetitorStatus,
+    EmailKind,
     EventType,
+    EvidenceSide,
+    FeedbackVia,
     FetchMethod,
     Priority,
     RecipientStatus,
@@ -35,6 +42,7 @@ from radar.enums import (
     SourceLabel,
     SourceStatus,
 )
+from radar.labels import TYPE_LABELS
 from radar.settings import Settings
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -534,11 +542,14 @@ RECIPIENT_SETTINGS = (
     "digest_time",
     "digest_floor",
     "send_empty",
+    "instant_on",
+    "instant_threshold",
+    "daily_cap",
 )
 
 
 def update_recipient(session: Session, recipient_id: int, **values: object) -> Recipient:
-    """Change a recipient's digest settings (validated like config.yaml)."""
+    """Change a recipient's digest and instant alert settings (validated like config.yaml)."""
     unknown = set(values) - set(RECIPIENT_SETTINGS)
     if unknown:
         raise RepoError(f"Unknown recipient settings: {', '.join(sorted(unknown))}")
@@ -560,6 +571,16 @@ def update_recipient(session: Session, recipient_id: int, **values: object) -> R
         floor = int(values["digest_floor"])  # type: ignore[call-overload]
         if not 0 <= floor <= 100:
             raise RepoError("Digest floor must be between 0 and 100")
+    if "instant_threshold" in values:
+        threshold = int(values["instant_threshold"])  # type: ignore[call-overload]
+        if not 0 <= threshold <= 100:
+            raise RepoError("Instant threshold must be between 0 and 100")
+    if "daily_cap" in values and int(values["daily_cap"]) < 0:  # type: ignore[call-overload]
+        raise RepoError("Daily cap can't be negative")
+    floor_after = int(values.get("digest_floor", recipient.digest_floor))  # type: ignore[call-overload]
+    threshold_after = int(values.get("instant_threshold", recipient.instant_threshold))  # type: ignore[call-overload]
+    if floor_after >= threshold_after:
+        raise RepoError("The digest floor must be below the instant threshold")
     for key, value in values.items():
         setattr(recipient, key, value)
     session.add(recipient)
@@ -589,3 +610,231 @@ def email_history(session: Session, limit: int = 50) -> list[SentEmail]:
         .limit(limit)
     ).all()
     return [SentEmail(send=s, recipient=e, events=int(n or 0)) for s, e, n in rows]
+
+
+# --- Feedback, mutes, noise ----------------------------------------------------------------
+
+
+def record_feedback(
+    session: Session,
+    *,
+    event_id: int,
+    value: int,
+    via: FeedbackVia,
+    recipient_id: int | None = None,
+) -> Feedback:
+    """One vote per recipient per event (the latest wins). UI votes have no recipient."""
+    if value not in (1, -1):
+        raise RepoError("Feedback is +1 (useful) or -1 (not useful)")
+    if session.get(Event, event_id) is None:
+        raise RepoError(f"No event with id {event_id}")
+    match = (
+        col(Feedback.recipient_id).is_(None)
+        if recipient_id is None
+        else Feedback.recipient_id == recipient_id
+    )
+    row = session.exec(select(Feedback).where(Feedback.event_id == event_id, match)).first()
+    if row is None:
+        row = Feedback(event_id=event_id, recipient_id=recipient_id, value=value, via=via)
+    row.value, row.via, row.created_at = value, via, utcnow()
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return row
+
+
+def add_mute(
+    session: Session,
+    recipient_id: int,
+    *,
+    competitor_id: int | None = None,
+    event_type: EventType | None = None,
+    keyword: str | None = None,
+) -> Mute:
+    keyword = (keyword or "").strip() or None
+    if competitor_id is None and event_type is None and keyword is None:
+        raise RepoError("A mute needs a competitor, a type or a keyword")
+    get_recipient(session, recipient_id)
+    existing = session.exec(
+        select(Mute).where(
+            Mute.recipient_id == recipient_id,
+            Mute.competitor_id == competitor_id if competitor_id is not None
+            else col(Mute.competitor_id).is_(None),
+            Mute.event_type == event_type if event_type is not None
+            else col(Mute.event_type).is_(None),
+            func.lower(Mute.keyword) == keyword.lower() if keyword is not None
+            else col(Mute.keyword).is_(None),
+        )
+    ).first()  # fmt: skip
+    if existing is not None:
+        return existing
+    mute = Mute(
+        recipient_id=recipient_id, competitor_id=competitor_id, event_type=event_type,
+        keyword=keyword,
+    )  # fmt: skip
+    session.add(mute)
+    session.commit()
+    session.refresh(mute)
+    return mute
+
+
+def remove_mute(session: Session, mute_id: int) -> None:
+    mute = session.get(Mute, mute_id)
+    if mute is not None:
+        session.delete(mute)
+        session.commit()
+
+
+def mute_label(mute: Mute, competitor: str | None) -> str:
+    """'Acme · Hiring', 'Acme', 'Hiring', 'keyword: webinar'."""
+    parts = [p for p in (competitor, TYPE_LABELS[mute.event_type] if mute.event_type else None)
+             if p]  # fmt: skip
+    if mute.keyword:
+        parts.append(f"keyword: {mute.keyword}")
+    return " · ".join(parts)
+
+
+def mutes_for(session: Session, recipient_id: int) -> list[tuple[Mute, str]]:
+    rows = session.exec(
+        select(Mute, Competitor.name)
+        .join(Competitor, col(Competitor.id) == Mute.competitor_id, isouter=True)
+        .where(Mute.recipient_id == recipient_id)
+        .order_by(col(Mute.created_at))
+    ).all()
+    return [(m, mute_label(m, name)) for m, name in rows]
+
+
+def set_noise(session: Session, event_id: int, noise: bool = True) -> None:
+    """Flag an event as noise: it is never emailed and is hidden on the Events page."""
+    event = session.get(Event, event_id)
+    if event is None:
+        raise RepoError(f"No event with id {event_id}")
+    event.noise_flag = noise
+    session.add(event)
+    session.commit()
+
+
+# --- Events --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EventSourceRow:
+    source: EventSource
+    label: SourceLabel | None
+    change: Change | None
+    evidence_side: EvidenceSide
+
+
+@dataclass(frozen=True)
+class EventRow:
+    event: Event
+    competitor: Competitor
+    sources: list[EventSourceRow]
+    emailed: str  # "Instant", "Digest 15 Dec" or ""
+    useful: int
+    not_useful: int
+
+    @property
+    def score_parts(self) -> dict[str, object]:
+        data: dict[str, object] = json.loads(self.event.score_parts_json or "{}")
+        return data
+
+    @property
+    def entities(self) -> dict[str, list[str]]:
+        data: dict[str, list[str]] = json.loads(self.event.entities_json or "{}")
+        return {k: v for k, v in data.items() if v}
+
+
+def _event_sources(session: Session, event_ids: list[int]) -> dict[int, list[EventSourceRow]]:
+    rows = session.exec(
+        select(EventSource, Change, Source.label, CandidateEvent.evidence_side)
+        .join(Change, col(Change.id) == EventSource.change_id, isouter=True)
+        .join(Source, col(Source.id) == Change.source_id, isouter=True)
+        .join(CandidateEvent, col(CandidateEvent.change_id) == Change.id, isouter=True)
+        .where(col(EventSource.event_id).in_(event_ids))
+        .order_by(col(EventSource.credibility).desc(), col(EventSource.added_at))
+    ).all()
+    out: dict[int, list[EventSourceRow]] = {}
+    for es, change, label, side in rows:
+        out.setdefault(es.event_id, []).append(
+            EventSourceRow(
+                es,
+                SourceLabel(label) if label else None,
+                change,
+                EvidenceSide(side) if side else EvidenceSide.ADDED,
+            )
+        )
+    return out
+
+
+def _emailed(session: Session, event_ids: list[int]) -> dict[int, str]:
+    rows = session.exec(
+        select(EmailEvent.event_id, EmailEvent.kind, EmailSend.sent_at)
+        .join(EmailSend, col(EmailSend.id) == EmailEvent.email_send_id)
+        .where(col(EmailEvent.event_id).in_(event_ids))
+        .order_by(col(EmailSend.sent_at))
+    ).all()
+    out: dict[int, str] = {}
+    for event_id, kind, sent_at in rows:
+        if out.get(event_id) == "Instant":
+            continue  # an instant alert is the more telling fact
+        out[event_id] = "Instant" if kind is EmailKind.INSTANT else f"Digest {sent_at:%-d %b}"
+    return out
+
+
+def list_events(
+    session: Session,
+    *,
+    competitor_ids: list[int] | None = None,
+    event_types: list[EventType] | None = None,
+    min_score: int = 0,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    search: str | None = None,
+    emailed: bool | None = None,
+    include_noise: bool = False,
+    include_catch_up: bool = True,
+    limit: int = 500,
+) -> list[EventRow]:
+    """Events newest first with their sources, email status and feedback counts."""
+    query = select(Event, Competitor).join(Competitor, col(Competitor.id) == Event.competitor_id)
+    if competitor_ids:
+        query = query.where(col(Competitor.id).in_(competitor_ids))
+    if event_types:
+        query = query.where(col(Event.event_type).in_(event_types))
+    if min_score:
+        query = query.where(col(Event.score) >= min_score)
+    if since is not None:
+        query = query.where(Event.first_seen_at >= since)
+    if until is not None:
+        query = query.where(Event.first_seen_at < until)
+    if not include_noise:
+        query = query.where(col(Event.noise_flag).is_(False))
+    if not include_catch_up:
+        query = query.where(col(Event.catch_up).is_(False))
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query = query.where(
+            or_(col(Event.title).ilike(like), col(Event.summary).ilike(like),
+                col(Event.reason).ilike(like))
+        )  # fmt: skip
+    rows = session.exec(query.order_by(col(Event.first_seen_at).desc()).limit(limit)).all()
+    ids = [e.id for e, _ in rows if e.id is not None]
+    sources = _event_sources(session, ids)
+    sent = _emailed(session, ids)
+    votes: dict[int, Counter[int]] = {}
+    for event_id, value in session.exec(
+        select(Feedback.event_id, Feedback.value).where(col(Feedback.event_id).in_(ids))
+    ).all():
+        votes.setdefault(event_id, Counter())[value] += 1
+    result = []
+    for event, competitor in rows:
+        assert event.id is not None
+        if emailed is not None and (event.id in sent) is not emailed:
+            continue
+        v = votes.get(event.id, Counter())
+        result.append(
+            EventRow(event, competitor, sources.get(event.id, []), sent.get(event.id, ""),
+                     v[1], v[-1])
+        )  # fmt: skip
+    return result

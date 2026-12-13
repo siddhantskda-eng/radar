@@ -1,0 +1,19 @@
+{% from "_text.txt" import event_text %}
+{{ subject }}
+{% if c.test %}
+
+This is a test alert. It does not change what you receive.
+{% endif %}
+{% for e in c.events %}
+
+{{ event_text(e, type_label) }}{% endfor %}
+{% if c.cap_notice %}
+
+{{ c.cap_notice }}
+{% endif %}
+
+--
+You get this because you added {{ c.footer.watched | join(', ') if c.footer.watched else 'competitors' }} to Radar.
+Unsubscribe: {{ c.footer.unsubscribe_url }}
+Sent by {{ c.footer.sender_name }}{% if c.footer.sender_contact %} - {{ c.footer.sender_contact }}{% endif %}{% if c.footer.postal_address %} - {{ c.footer.postal_address }}{% endif %}
+

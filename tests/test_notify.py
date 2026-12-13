@@ -1,4 +1,4 @@
-"""Digests: slots, first digest, never twice, filters, owner notes; interim cluster stage."""
+"""Digests: slots, first digest, never twice, filters, owner notes."""
 
 from __future__ import annotations
 
@@ -97,8 +97,10 @@ def candidate(engine: Engine, source_id: int, title: str, **kw: Any) -> int:
 
 
 def event(engine: Engine, source_id: int, title: str, *, at: datetime = MON - timedelta(days=2),
-          **kw: Any) -> int:  # fmt: skip
-    """An event with one source, as the cluster stage leaves it."""
+          score: int = 50, reason: str | None = None, **kw: Any) -> int:  # fmt: skip
+    """An event with one source, as the cluster and score stages leave it. The default
+    score is above the digest floor and below the instant threshold."""
+    catch_up = bool(kw.get("catch_up", False))
     ce_id = candidate(engine, source_id, title, detected_at=at, **kw)
     with Session(engine) as s:
         ce = s.get(CandidateEvent, ce_id)
@@ -106,10 +108,13 @@ def event(engine: Engine, source_id: int, title: str, *, at: datetime = MON - ti
         assert ce is not None and src is not None
         ev = Event(competitor_id=src.competitor_id, event_type=ce.event_type, title=title,
                    summary=ce.summary, credibility=1.0, first_seen_at=at,
-                   updated_at=at)  # fmt: skip
+                   updated_at=at, score=score, scored_at=at, reason=reason,
+                   catch_up=catch_up)  # fmt: skip
         s.add(ev)
         s.flush()
         assert ev.id is not None
+        ce.event_id = ev.id
+        s.add(ce)
         s.add(EventSource(event_id=ev.id, change_id=ce.change_id, url=src.url,
                           source_kind=src.kind, credibility=1.0,
                           evidence_quote=ce.evidence_quote))  # fmt: skip
@@ -141,7 +146,7 @@ def recipient(
 def notify(engine: Engine, settings: Settings, transport: FakeTransport, now: datetime) -> Run:
     run_id = pipeline.start_run(
         engine, settings, trigger=RunTrigger.MANUAL, background=False,
-        stages=[stage_named("cluster"), stage_named("notify")],
+        stages=[stage_named("notify")],
         fetcher_factory=FakeWeb().factory(),
         mailer_factory=fakemail.factory(transport, now=lambda: now), now=lambda: now,
     )  # fmt: skip
@@ -184,21 +189,6 @@ def test_latest_slot(freq: str, day: str, tz: str, at: str, now: datetime, slot:
 def test_digest_off_has_no_slot() -> None:
     r = Recipient(email="a@example.com", digest_frequency=DigestFrequency.OFF)
     assert latest_slot(r, MON) is None
-
-
-# --- interim cluster -----------------------------------------------------------------------
-
-
-def test_cluster_makes_one_event_per_candidate(engine: Engine, settings: Settings) -> None:
-    sid = competitor_with_source(engine)
-    candidate(engine, sid, "Launched Stripe Connect", catch_up=True, side=EvidenceSide.REMOVED)
-    notify(engine, settings, FakeTransport(), MON)
-    notify(engine, settings, FakeTransport(), MON)  # rerun: no duplicate
-    with Session(engine) as s:
-        [ev] = s.exec(select(Event)).all()
-        [es] = s.exec(select(EventSource)).all()
-    assert ev.title == "Launched Stripe Connect" and ev.catch_up and ev.credibility == 1.0
-    assert es.event_id == ev.id and es.url == "https://acme.io/changelog"
 
 
 # --- regular digests -----------------------------------------------------------------------

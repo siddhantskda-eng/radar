@@ -16,9 +16,10 @@ from sqlmodel import Session
 
 from radar.db.models import EmailEvent, EmailSend, Recipient
 from radar.db.types import utcnow
-from radar.enums import EmailKind, EmailStatus
+from radar.enums import EmailKind, EmailStatus, EventType
+from radar.labels import TYPE_LABELS
 from radar.mail import tokens
-from radar.mail.content import ConfirmContent
+from radar.mail.content import ConfirmContent, FeedbackLinks
 from radar.mail.render import Rendered, render_confirm
 from radar.mail.transport import OutgoingEmail, Transport, default_transport, transport_problem
 from radar.settings import Secrets, Settings
@@ -77,6 +78,37 @@ class Mailer:
             tokens.Action.UNSUBSCRIBE, recipient, target=recipient.email, one_click=True
         )
         return page, one_click
+
+    def event_links(
+        self,
+        recipient: Recipient,
+        *,
+        event_id: int,
+        competitor_id: int,
+        competitor: str,
+        event_type: EventType,
+    ) -> FeedbackLinks:
+        """Feedback and mute links for one event block (valid 30 days). Targets are
+        "<address>|<event_id>:<±1>" and "<address>|<competitor_id>:<type>": bound to the
+        address like the other links, because SQLite reuses ids."""
+
+        def feedback(value: int) -> str:
+            return self.link(
+                tokens.Action.FEEDBACK, recipient, target=f"{recipient.email}|{event_id}:{value}",
+                ttl=tokens.FEEDBACK_TTL,
+            )  # fmt: skip
+
+        return FeedbackLinks(
+            useful=feedback(1),
+            not_useful=feedback(-1),
+            mute=self.link(
+                tokens.Action.MUTE,
+                recipient,
+                target=f"{recipient.email}|{competitor_id}:{event_type.value}",
+                ttl=tokens.MUTE_TTL,
+            ),
+            mute_label=f"Mute {TYPE_LABELS[event_type]} for {competitor}",
+        )
 
     # --- sending ----------------------------------------------------------------------------
 

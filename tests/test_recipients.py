@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 
 from radar import pipeline
 from radar.db import repo
-from radar.db.models import EmailSend, Recipient
+from radar.db.models import EmailEvent, EmailSend, Recipient
 from radar.enums import DigestFrequency, EmailKind, RecipientStatus
 from radar.links.app import create_app
 from radar.mail import tokens
@@ -160,6 +160,29 @@ def test_test_digest_uses_examples_and_needs_confirmation(
     assert "(example)" in msg.text and "This is a test digest" in msg.text
     assert msg.unsubscribe_url and "/u/one-click/" in msg.unsubscribe_url
     assert get(engine, rid).first_digest_pending  # a test changes nothing
+
+
+def test_test_instant_uses_top_events_or_an_example(engine: Engine, settings: Settings) -> None:
+    from tests.test_notify import competitor_with_source, event
+
+    transport = FakeTransport()
+    make = fakemail.factory(transport)
+    rid = add(engine, settings, "a@example.com")
+    confirm(engine, rid)
+    subject = pipeline.send_test_instant(engine, settings, rid, mailer_factory=make)
+    assert subject.startswith("[Radar test]") and "(example)" in transport.sent[0].text
+
+    sid = competitor_with_source(engine)
+    now = datetime.now(UTC)
+    for i, score in enumerate((40, 90, 75, 60)):
+        event(engine, sid, f"Launch {i}", at=now - timedelta(days=1), score=score)
+    subject = pipeline.send_test_instant(engine, settings, rid, mailer_factory=make)
+    assert subject == "[Radar test] 3 updates: Acme"
+    text = transport.sent[1].text
+    assert text.index("Launch 1") < text.index("Launch 2") < text.index("Launch 3")
+    assert "Launch 0" not in text and "/f/" in text
+    with Session(engine) as s:
+        assert s.exec(select(EmailEvent)).all() == []  # nothing recorded as sent
 
 
 # --- link pages ----------------------------------------------------------------------------

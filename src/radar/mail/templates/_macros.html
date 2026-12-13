@@ -14,6 +14,9 @@
     {% if e.evidence_removed %}<span style="color:#991B1B;">Removed:</span> <em style="text-decoration:line-through;color:#991B1B;">&ldquo;{{ e.evidence_quote }}&rdquo;</em>{% else %}<em>&ldquo;{{ e.evidence_quote }}&rdquo;</em>{% endif %}
   </div>
   <div style="margin-top:4px;font-size:13px;">Source: <a href="{{ e.url }}" style="color:#3A4FD6;">{{ e.source_name }}</a>{% if e.more_sources %} &middot; +{{ e.more_sources }} more source{{ 's' if e.more_sources > 1 }}{% endif %}</div>
+  {% if e.links %}
+  <div style="margin-top:10px;font-size:13px;"><a href="{{ e.links.useful }}" style="color:#15803D;text-decoration:none;">&#128077; Useful</a> &nbsp;&middot;&nbsp; <a href="{{ e.links.not_useful }}" style="color:#991B1B;text-decoration:none;">&#128078; Not useful</a> &nbsp;&middot;&nbsp; <a href="{{ e.links.mute }}" style="color:#6B7280;">{{ e.links.mute_label }}</a></div>
+  {% endif %}
 </div>
 {% endmacro %}
 

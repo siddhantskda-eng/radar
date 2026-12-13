@@ -1,4 +1,4 @@
-"""Notify stage: digests and the first (catch-up) digest. Instant alerts come in step 6.
+"""Notify stage: digests, the first (catch-up) digest, and instant alerts (`instant.py`).
 
 Digest path (ARCHITECTURE.md, "Notification"):
 - Each active recipient has at most one digest per slot: `daily:<local date>` or
@@ -6,9 +6,9 @@ Digest path (ARCHITECTURE.md, "Notification"):
   it is not before the recipient confirmed, and no `email_send` row holds it (a unique
   index makes this at most once even across processes).
 - Window: since the recipient's last digest (or one day / seven days before the slot).
-- Events: weight above 0, not flagged noise, score at least the recipient's floor (events
-  not scored yet are included until scoring arrives in step 6), not muted, updated in
-  the window and never listed in an earlier digest for this recipient. Events already
+- Events: weight above 0 (current profile version), not flagged noise, scored at least
+  the recipient's floor, not muted, updated in the window and never listed in an
+  earlier digest for this recipient. Top events carry feedback and mute links. Events already
   sent as instant alerts appear as "Already sent" lines. Top = up to 5 by score.
 - Empty digests are skipped (logged as `skipped` for the slot) unless `send_empty` is on.
   The first digest is sent even when empty.
@@ -22,6 +22,7 @@ Regular digests wait until it has gone out.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -58,11 +59,22 @@ from radar.enums import (
     Weekday,
 )
 from radar.labels import LABEL_NAMES
-from radar.mail.content import CompetitorGroup, DigestContent, DigestKind, EventItem, Footer
+from radar.mail.content import (
+    CompetitorGroup,
+    DigestContent,
+    DigestKind,
+    EventItem,
+    FeedbackLinks,
+    Footer,
+    InstantContent,
+)
 from radar.mail.mailer import Mailer
-from radar.mail.render import EN_DASH, render_digest
+from radar.mail.render import EN_DASH, render_digest, render_instant
+from radar.profile import store
 from radar.settings import Settings
+from radar.stages import instant
 from radar.stages.base import StageContext, StageResult
+from radar.stages.instant import muted
 
 log = structlog.get_logger(__name__)
 
@@ -144,11 +156,10 @@ def first_digest_ready(session: Session, recipient: Recipient) -> bool:
     ).one()
     if unclassified:
         return False
-    with_event = select(EventSource.change_id).where(col(EventSource.change_id).is_not(None))
     unclustered = session.exec(
         select(func.count())
         .select_from(CandidateEvent)
-        .where(col(CandidateEvent.change_id).not_in(with_event))
+        .where(col(CandidateEvent.event_id).is_(None))
     ).one()
     return unclustered == 0
 
@@ -206,22 +217,18 @@ def _slot_used(session: Session, recipient_id: int, slot: str) -> bool:
 # --- content ---------------------------------------------------------------------------------
 
 
-def _muted(event: Event, mutes: list[Mute]) -> bool:
-    text = f"{event.title} {event.summary}".lower()
-    for m in mutes:
-        if m.keyword and m.keyword.lower() not in text:
-            continue
-        if m.competitor_id is not None and m.competitor_id != event.competitor_id:
-            continue
-        if m.event_type is not None and m.event_type != event.event_type:
-            continue
-        return True
-    return False
+LinkMaker = Callable[[Event, Competitor], FeedbackLinks]
 
 
-def _event_items(
-    session: Session, events: list[tuple[Event, Competitor]], tz: ZoneInfo
+def event_items(
+    session: Session,
+    events: list[tuple[Event, Competitor]],
+    tz: ZoneInfo,
+    links: LinkMaker | None = None,
+    texts: dict[int, tuple[str, str | None]] | None = None,
 ) -> list[EventItem]:
+    """Email blocks for events, with their best source first. `texts` overrides an event's
+    summary and reason (the email summary, for instant alerts)."""
     items: list[EventItem] = []
     for event, competitor in events:
         assert event.id is not None
@@ -236,13 +243,14 @@ def _event_items(
         if not sources:
             continue  # an event always has a source; skip rather than email without one
         first, source, candidate = sources[0]
+        summary, reason = (texts or {}).get(event.id, (event.summary, event.reason))
         items.append(
             EventItem(
                 event_id=event.id,
                 competitor=competitor.name,
                 event_type=event.event_type,
                 title=event.title,
-                summary=event.summary,
+                summary=summary,
                 date_label=f"{event.first_seen_at.astimezone(tz):%-d %b}",
                 url=first.url,
                 source_name=LABEL_NAMES[source.label] if source is not None else "Source",
@@ -251,8 +259,9 @@ def _event_items(
                     candidate is not None and candidate.evidence_side is EvidenceSide.REMOVED
                 ),
                 more_sources=len(sources) - 1,
-                reason=event.reason,
+                reason=reason,
                 score=event.score,
+                links=links(event, competitor) if links is not None else None,
             )
         )
     return items
@@ -281,6 +290,8 @@ def build_digest(
     since: datetime,
     until: datetime,
     unsubscribe_url: str,
+    weights: Mapping[EventType, int],
+    links: LinkMaker | None = None,
     test: bool = False,
 ) -> DigestContent:
     assert recipient.id is not None
@@ -315,16 +326,15 @@ def build_digest(
     for event, competitor in rows:
         if event.id in listed_before:
             continue
-        if settings.weights.for_type(event.event_type) == 0 or _muted(event, mutes):
+        if weights.get(event.event_type, 0) == 0 or muted(event, mutes):
             continue
-        if event.score is not None and event.score < recipient.digest_floor:
-            continue
+        if event.score is None or event.score < recipient.digest_floor:
+            continue  # not scored yet (scoring waits for budget), or below the floor
         (already if event.id in sent_instantly else fresh).append((event, competitor))
-    fresh.sort(
-        key=lambda ec: (ec[0].score is None, -(ec[0].score or 0), -ec[0].first_seen_at.timestamp())
-    )
-    items = _event_items(session, fresh, tz)
-    top, rest = items[:TOP_EVENTS], items[TOP_EVENTS:]
+    fresh.sort(key=lambda ec: (-(ec[0].score or 0), -ec[0].first_seen_at.timestamp()))
+    top = event_items(session, fresh[:TOP_EVENTS], tz, links)
+    rest = event_items(session, fresh[TOP_EVENTS:], tz)
+    items = top + rest
     groups: dict[str, list[EventItem]] = {}
     for item in rest:
         groups.setdefault(item.competitor, []).append(item)
@@ -340,7 +350,7 @@ def build_digest(
         .where(Competitor.status == CompetitorStatus.ACTIVE)
         .order_by(col(Competitor.name))
     ).all()
-    already_items = _event_items(session, already, tz)
+    already_items = event_items(session, already, tz)
     with_events = {i.competitor for i in items} | {i.competitor for i in already_items}
     counts = Counter(i.event_type for i in items)
 
@@ -402,21 +412,154 @@ def window_start(session: Session, recipient: Recipient, slot_at: datetime) -> d
 # --- stage -----------------------------------------------------------------------------------
 
 
+def footer_for(settings: Settings, recipient: Recipient, session: Session, unsub: str) -> Footer:
+    active = session.exec(
+        select(Competitor.name)
+        .where(Competitor.status == CompetitorStatus.ACTIVE)
+        .order_by(col(Competitor.name))
+    ).all()
+    sender = settings.email.sender
+    return Footer(
+        recipient=recipient.email,
+        watched=list(active),
+        sender_name=sender.name,
+        sender_contact=sender.contact,
+        postal_address=sender.postal_address,
+        unsubscribe_url=unsub,
+        schedule_label=schedule_label(recipient),
+    )
+
+
+def link_maker(mailer: Mailer, recipient: Recipient) -> LinkMaker:
+    def make(event: Event, competitor: Competitor) -> FeedbackLinks:
+        assert event.id is not None and competitor.id is not None
+        return mailer.event_links(
+            recipient,
+            event_id=event.id,
+            competitor_id=competitor.id,
+            competitor=competitor.name,
+            event_type=event.event_type,
+        )
+
+    return make
+
+
+def _ids(raw: str) -> list[int]:
+    return [int(x) for x in raw.split("-") if x]
+
+
 class NotifyStage:
+    """Digests (scheduled and first) and instant alerts. Items of one recipient run one
+    at a time, so the daily cap is counted correctly."""
+
     name = "notify"
     version = "1"
-    needs_llm = False
+    needs_llm = False  # uses the LLM for email summaries when there is one
     needs_mailer = True
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
-        return [d.key for d in due_digests(session, ctx.now())]
+        # Instant alerts first: when a digest is due in the same run, it lists what the
+        # alerts did not (items of one recipient run in this order).
+        now = ctx.now()
+        keys: list[str] = []
+        weights = store.current(ctx.engine, ctx.settings).weights
+        recipients = session.exec(
+            select(Recipient)
+            .where(Recipient.status == RecipientStatus.ACTIVE)
+            .order_by(col(Recipient.id))
+        ).all()
+        for r in recipients:
+            p = instant.plan(session, ctx.settings, r, now, weights)
+            if p.hold:
+                keys.append(f"hold:{r.id}:{'-'.join(map(str, p.hold))}")
+            keys += [f"instant:{r.id}:{'-'.join(map(str, b))}" for b in p.batches]
+        return keys + [d.key for d in due_digests(session, now)]
+
+    def serial_key(self, item_key: str) -> str:
+        return f"recipient:{item_key.split(':')[1]}"
 
     async def process(self, item_key: str, ctx: StageContext) -> StageResult:
         mailer = ctx.mailer
         if mailer is None:
             raise RuntimeError("notify needs a mailer")
+        kind = item_key.split(":", 1)[0]
+        if kind == "instant":
+            return await self._instant(item_key, ctx, mailer)
+        if kind == "hold":
+            _, rid, ids = item_key.split(":", 2)
+            with Session(ctx.engine) as session:
+                n = instant.hold(session, int(rid), _ids(ids), ctx.now())
+            return StageResult(detail=f"held {n} for tomorrow", counts={"held": n})
+        return await self._digest(item_key, ctx, mailer)
+
+    # --- instant ----------------------------------------------------------------------------
+
+    async def _instant(self, item_key: str, ctx: StageContext, mailer: Mailer) -> StageResult:
+        _, rid, raw = item_key.split(":", 2)
+        now = ctx.now()
+        with Session(ctx.engine) as session:
+            recipient = session.get(Recipient, int(rid))
+            if recipient is None or recipient.status is not RecipientStatus.ACTIVE:
+                return StageResult(detail="recipient no longer active")
+            # Re-check at send time: another email may have taken the cap or these events.
+            emailed = set(
+                session.exec(
+                    select(EmailEvent.event_id).where(EmailEvent.recipient_id == recipient.id)
+                )
+            )
+            room = max(recipient.daily_cap - instant.sent_today(session, recipient, now), 0)
+            ids = [i for i in _ids(raw) if i not in emailed][:room]
+            if not ids:
+                return StageResult(detail="nothing left to send")
+            rows = session.exec(
+                select(Event, Competitor)
+                .join(Competitor, col(Competitor.id) == Event.competitor_id)
+                .where(col(Event.id).in_(ids))
+            ).all()
+            order = {eid: n for n, eid in enumerate(ids)}
+            events = sorted(rows, key=lambda ec: order[ec[0].id or 0])
+            for ev, _c in events:
+                session.expunge(ev)
+            reaches_cap = instant.sent_today(session, recipient, now) + len(ids) >= (
+                recipient.daily_cap
+            )
+            page_url, one_click = mailer.unsubscribe_urls(recipient)
+            footer = footer_for(ctx.settings, recipient, session, page_url)
+            session.expunge(recipient)
+
+        texts = await instant.email_texts(ctx.engine, ctx.llm, events)
+        with Session(ctx.engine) as session:
+            items = event_items(
+                session, events, ZoneInfo(recipient.timezone), link_maker(mailer, recipient), texts
+            )
+        if not items:
+            return StageResult(detail="no events with a source")
+        content = InstantContent(
+            events=items,
+            footer=footer,
+            cap_notice=instant.cap_notice(recipient) if reaches_cap else None,
+        )
+        rendered = render_instant(content)
+        await mailer.deliver(
+            ctx.engine,
+            recipient,
+            rendered,
+            kind=EmailKind.INSTANT,
+            event_ids=content.event_ids,
+            unsubscribe_url=one_click,
+        )
+        assert recipient.id is not None
+        with Session(ctx.engine) as session:
+            instant.release(session, recipient.id, content.event_ids)
+        log.info("instant_alert", recipient_id=recipient.id, events=content.event_ids)
+        return StageResult(detail=rendered.subject, counts={"emails": 1})
+
+    # --- digests ----------------------------------------------------------------------------
+
+    async def _digest(self, item_key: str, ctx: StageContext, mailer: Mailer) -> StageResult:
         due = Due.parse(item_key)
         now = ctx.now()
+        weights = store.current(ctx.engine, ctx.settings).weights
         with Session(ctx.engine) as session:
             recipient = session.get(Recipient, due.recipient_id)
             if recipient is None or recipient.status is not RecipientStatus.ACTIVE:
@@ -440,12 +583,14 @@ class NotifyStage:
                 since=since,
                 until=now,
                 unsubscribe_url=page_url,
+                weights=weights,
+                links=link_maker(mailer, recipient),
             )
             session.expunge(recipient)
 
-        return await self._send(ctx, mailer, recipient, due, content, one_click)
+        return await self._send_digest(ctx, mailer, recipient, due, content, one_click)
 
-    async def _send(
+    async def _send_digest(
         self,
         ctx: StageContext,
         mailer: Mailer,
@@ -484,8 +629,10 @@ class NotifyStage:
                 result = StageResult(detail=rendered.subject, counts={"emails": 1})
         except IntegrityError:
             return StageResult(detail="already sent")
-        if due.first:
-            with Session(ctx.engine) as session:
+        with Session(ctx.engine) as session:
+            # Held events listed in a digest are delivered; stop holding them.
+            instant.release(session, recipient.id, content.event_ids)
+            if due.first:
                 row = session.get(Recipient, recipient.id)
                 if row is not None:
                     row.first_digest_pending = False

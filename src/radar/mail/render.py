@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
 from radar.labels import TYPE_COLORS, TYPE_LABELS
-from radar.mail.content import ConfirmContent, DigestContent
+from radar.mail.content import ConfirmContent, DigestContent, InstantContent
 
 EN_DASH = "\u2013"
 
@@ -75,4 +75,23 @@ def render_confirm(content: ConfirmContent) -> Rendered:
         subject=subject,
         html=_ENV.get_template("confirm.html").render(**data),
         text=_ENV.get_template("confirm.txt").render(**data),
+    )
+
+
+def instant_subject(content: InstantContent) -> str:
+    prefix = "[Radar test]" if content.test else "[Radar]"
+    events = content.events
+    if len(events) == 1:
+        return f"{prefix} {events[0].competitor}: {events[0].title}"
+    names = list(dict.fromkeys(e.competitor for e in events))
+    return f"{prefix} {len(events)} updates: {', '.join(names)}"
+
+
+def render_instant(content: InstantContent) -> Rendered:
+    subject = instant_subject(content)
+    data = {"c": content, "subject": subject}
+    return Rendered(
+        subject=subject,
+        html=_ENV.get_template("instant.html").render(**data),
+        text=_ENV.get_template("instant.txt").render(**data),
     )

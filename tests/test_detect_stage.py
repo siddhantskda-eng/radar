@@ -101,7 +101,8 @@ def test_page_change_detected_after_baseline(engine: Engine, settings: Settings)
         stages = s.exec(
             select(RunStage).where(RunStage.run_id == r.id).order_by(RunStage.id)  # type: ignore[arg-type]
         ).all()
-    assert [st.stage for st in stages] == ["fetch", "detect", "classify", "cluster", "notify"]
+    expected = ["fetch", "detect", "classify", "cluster", "score", "notify"]
+    assert [st.stage for st in stages] == expected
 
 
 def test_date_only_edit_makes_no_change(engine: Engine, settings: Settings) -> None:

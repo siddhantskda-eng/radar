@@ -1,7 +1,7 @@
 """Alerts page (DESIGN.md, "Page 3: Alerts").
 
-This build step has recipients (double opt-in, owner), digest settings, a test digest and
-the sent-email log. Instant alert settings and mutes arrive with instant alerts (step 6).
+Recipients (double opt-in, owner), instant alert and digest settings, mutes, test emails
+and the sent-email log. Settings in the cards apply to the selected recipient.
 """
 
 from __future__ import annotations
@@ -154,6 +154,44 @@ def recipients_card(recipients: list[Recipient]) -> Recipient | None:
         return chosen
 
 
+def instant_card(recipient: Recipient) -> None:
+    assert recipient.id is not None
+    with st.container(border=True):
+        st.subheader("Instant alerts")
+        with st.form(f"instant-{recipient.id}", border=False):
+            on = st.toggle("Instant alerts on", value=recipient.instant_on)
+            threshold = st.slider(
+                "Threshold",
+                0,
+                100,
+                recipient.instant_threshold,
+                help="New events scoring at least this are emailed within the hour",
+            )
+            cap = st.number_input(
+                "Daily cap",
+                min_value=0,
+                max_value=50,
+                value=recipient.daily_cap,
+                step=1,
+                help="Maximum events per day; up to 3 events share one email",
+            )
+            if st.form_submit_button("Save instant settings", type="primary"):
+                with Session(engine) as session:
+                    try:
+                        repo.update_recipient(
+                            session,
+                            recipient.id,
+                            instant_on=on,
+                            instant_threshold=int(threshold),
+                            daily_cap=int(cap),
+                        )
+                    except repo.RepoError as exc:
+                        flash("error", str(exc))
+                    else:
+                        flash("success", "Instant alert settings saved.")
+                st.rerun()
+
+
 def digest_card(recipient: Recipient) -> None:
     assert recipient.id is not None
     with st.container(border=True):
@@ -185,7 +223,7 @@ def digest_card(recipient: Recipient) -> None:
                 0,
                 100,
                 recipient.digest_floor,
-                help="Events below this stay in the app only. Applies once scoring arrives.",
+                help="Events below this stay in the app only",
             )
             send_empty = st.toggle(
                 "Send a short note when nothing changed", value=recipient.send_empty
@@ -209,7 +247,41 @@ def digest_card(recipient: Recipient) -> None:
                         flash("success", "Digest settings saved.")
                 st.rerun()
         if recipient.digest_frequency is DigestFrequency.OFF:
-            st.caption("Digests are off for this address.")
+            st.caption("Events over the daily cap are sent with the next day's instant alerts.")
+
+
+def mutes_card(recipient: Recipient) -> None:
+    assert recipient.id is not None
+    with st.container(border=True):
+        st.subheader("Mutes")
+        with Session(engine) as session:
+            mutes = repo.mutes_for(session, recipient.id)
+        if mutes:
+            st.caption("Muted updates are never emailed to this address. Click one to unmute.")
+            chips = st.columns(3)
+            for i, (mute, label) in enumerate(mutes):
+                if chips[i % 3].button(f"{label}  \u00d7", key=f"unmute-{mute.id}"):
+                    assert mute.id is not None
+                    with Session(engine) as session:
+                        repo.remove_mute(session, mute.id)
+                    flash("success", f"Unmuted {label}.")
+                    st.rerun()
+        else:
+            st.caption("No mutes. Mute a type for a competitor from an email or the Events page.")
+        with st.form(f"mute-keyword-{recipient.id}", clear_on_submit=True, border=False):
+            cols = st.columns([4, 1])
+            keyword = cols[0].text_input(
+                "Keyword", placeholder="Mute a keyword, e.g. webinar", label_visibility="collapsed"
+            )
+            if cols[1].form_submit_button("Mute", width="stretch"):
+                with Session(engine) as session:
+                    try:
+                        repo.add_mute(session, recipient.id, keyword=keyword)
+                    except repo.RepoError as exc:
+                        flash("error", str(exc))
+                    else:
+                        flash("success", f"Muted keyword \u201c{keyword.strip()}\u201d.")
+                st.rerun()
 
 
 def test_card(recipient: Recipient) -> None:
@@ -218,6 +290,14 @@ def test_card(recipient: Recipient) -> None:
         st.subheader("Test")
         st.caption("Uses events from the last 30 days, or examples if there are none yet.")
         disabled = recipient.status is not RecipientStatus.ACTIVE
+        if st.button("Send test instant alert", disabled=disabled):
+            try:
+                subject = pipeline.send_test_instant(engine, settings, recipient.id)
+            except (repo.RepoError, MailerNotConfigured, TransportError) as exc:
+                flash("error", str(exc))
+            else:
+                flash("success", f"Sent \u201c{subject}\u201d to {recipient.email}.")
+            st.rerun()
         if st.button("Send test digest", disabled=disabled):
             try:
                 subject = pipeline.send_test_digest(engine, settings, recipient.id)
@@ -278,8 +358,10 @@ left, right = st.columns([3, 2])
 with left:
     selected = recipients_card(recipients)
     if selected is not None:
+        instant_card(selected)
         digest_card(selected)
 with right:
     if selected is not None:
+        mutes_card(selected)
         test_card(selected)
     history_card()

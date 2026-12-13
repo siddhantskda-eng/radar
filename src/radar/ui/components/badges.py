@@ -93,3 +93,14 @@ def relative_time(when: datetime | None, *, now: datetime | None = None, empty: 
 
 def short_date(when: datetime | None) -> str:
     return when.strftime("%-d %b") if when else "—"
+
+
+def score_chip(score: int | None, *, threshold: int = 70, floor: int = 30) -> str:
+    """Score chip: green at the instant threshold, blue at the digest floor, grey below."""
+    if score is None:
+        return pill("Not scored", "#F3F4F6", "#6B7280")
+    if score >= threshold:
+        return pill(str(score), "#DCFCE7", "#166534")
+    if score >= floor:
+        return pill(str(score), "#E0E7FF", "#3730A3")
+    return pill(str(score), "#F3F4F6", "#4B5563")

@@ -17,19 +17,21 @@ from sqlalchemy import Engine
 from sqlmodel import Session, col, select
 
 from radar.db import repo
-from radar.db.models import Recipient, Run, RunStage, Source
+from radar.db.models import Competitor, Event, Recipient, Run, RunStage, Source
 from radar.db.types import utcnow
 from radar.enums import EmailKind, RecipientStatus, RunStatus, RunTrigger, SourceLabel, SourceStatus
 from radar.llm.client import LLMFactory, default_llm
+from radar.mail.content import InstantContent
 from radar.mail.mailer import MailerFactory, MailerNotConfigured, default_mailer, require_mailer
-from radar.mail.render import render_digest
+from radar.mail.render import render_digest, render_instant
 from radar.mail.transport import TransportError
 from radar.pipeline import lock
 from radar.pipeline.registry import default_stages
 from radar.pipeline.runner import FetcherFactory, Runner, default_fetcher
+from radar.profile import store as profile_store
 from radar.settings import Settings
 from radar.sources.inspect import Inspection, SourceRejected, inspect_url
-from radar.stages import notify
+from radar.stages import instant, notify
 from radar.stages.base import Stage
 
 TEST_DIGEST_DAYS = 30
@@ -46,6 +48,7 @@ __all__ = [
     "resend_confirmation",
     "run_progress",
     "send_test_digest",
+    "send_test_instant",
     "start_run",
 ]
 
@@ -278,12 +281,9 @@ def send_test_digest(
     are none). Changes nothing about what the recipient gets next. Returns the subject."""
     mailer = require_mailer(settings, mailer_factory)
     now = mailer.now()
+    weights = profile_store.current(engine, settings).weights
     with Session(engine) as session:
-        recipient = repo.get_recipient(session, recipient_id)
-        if recipient.status is not RecipientStatus.ACTIVE:
-            raise repo.RepoError(
-                f"{recipient.email} has not confirmed; Radar only emails confirmed addresses"
-            )
+        recipient = _confirmed(session, recipient_id)
         page_url, one_click = mailer.unsubscribe_urls(recipient)
         content = notify.build_digest(
             session,
@@ -293,6 +293,8 @@ def send_test_digest(
             since=now - timedelta(days=TEST_DIGEST_DAYS),
             until=now,
             unsubscribe_url=page_url,
+            weights=weights,
+            links=notify.link_maker(mailer, recipient),
             test=True,
         )
         session.expunge(recipient)
@@ -305,3 +307,49 @@ def send_test_digest(
         mailer.deliver(engine, recipient, rendered, kind=EmailKind.TEST, unsubscribe_url=one_click)
     )
     return rendered.subject
+
+
+def send_test_instant(
+    engine: Engine,
+    settings: Settings,
+    recipient_id: int,
+    *,
+    mailer_factory: MailerFactory = default_mailer,
+) -> str:
+    """Email a test instant alert with the top-scored events of the last 30 days (or
+    examples). Records nothing as sent, so real alerts are unaffected."""
+    mailer = require_mailer(settings, mailer_factory)
+    now = mailer.now()
+    with Session(engine) as session:
+        recipient = _confirmed(session, recipient_id)
+        rows = list(
+            session.exec(
+                select(Event, Competitor)
+                .join(Competitor, col(Competitor.id) == Event.competitor_id)
+                .where(col(Event.score).is_not(None))
+                .where(Event.first_seen_at >= now - timedelta(days=TEST_DIGEST_DAYS))
+                .order_by(col(Event.score).desc())
+                .limit(instant.PER_EMAIL)
+            ).all()
+        )
+        tz = ZoneInfo(recipient.timezone)
+        items = notify.event_items(session, rows, tz, notify.link_maker(mailer, recipient))
+        if not items:
+            items = notify.sample_items(f"{now.astimezone(tz):%-d %b}")[:1]
+        page_url, one_click = mailer.unsubscribe_urls(recipient)
+        footer = notify.footer_for(settings, recipient, session, page_url)
+        session.expunge(recipient)
+    rendered = render_instant(InstantContent(events=items, footer=footer, test=True))
+    asyncio.run(
+        mailer.deliver(engine, recipient, rendered, kind=EmailKind.TEST, unsubscribe_url=one_click)
+    )
+    return rendered.subject
+
+
+def _confirmed(session: Session, recipient_id: int) -> Recipient:
+    recipient = repo.get_recipient(session, recipient_id)
+    if recipient.status is not RecipientStatus.ACTIVE:
+        raise repo.RepoError(
+            f"{recipient.email} has not confirmed; Radar only emails confirmed addresses"
+        )
+    return recipient

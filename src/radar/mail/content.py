@@ -24,8 +24,17 @@ class EventItem:
     evidence_quote: str
     evidence_removed: bool = False
     more_sources: int = 0
-    reason: str | None = None  # "why it matters", from scoring (step 6)
+    reason: str | None = None  # "why it matters", from scoring
     score: int | None = None
+    links: FeedbackLinks | None = None
+
+
+@dataclass(frozen=True)
+class FeedbackLinks:
+    useful: str
+    not_useful: str
+    mute: str
+    mute_label: str  # "Mute Hiring for Acme"
 
 
 @dataclass(frozen=True)
@@ -81,3 +90,15 @@ class ConfirmContent:
     sender_name: str
     sender_contact: str
     postal_address: str
+
+
+@dataclass(frozen=True)
+class InstantContent:
+    events: list[EventItem]
+    footer: Footer
+    cap_notice: str | None = None
+    test: bool = False
+
+    @property
+    def event_ids(self) -> list[int]:
+        return [e.event_id for e in self.events]

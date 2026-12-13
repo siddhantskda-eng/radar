@@ -87,7 +87,7 @@ def test_stage_command(tmp_path: Path) -> None:
     unknown = runner.invoke(app, ["stage", "nope"])
     assert (
         unknown.exit_code == 1
-        and "stages: fetch, detect, classify, cluster, notify" in unknown.output
+        and "stages: fetch, detect, classify, cluster, score, notify" in unknown.output
     )
 
 
@@ -108,3 +108,8 @@ def test_recipient_commands_without_email_setup(tmp_path: Path) -> None:
     resend = runner.invoke(app, ["recipient", "resend", "1"])
     assert resend.exit_code == 1 and "Email is not set up" in resend.output
     assert runner.invoke(app, ["recipient", "remove", "1", "--yes"]).exit_code == 0
+
+
+def test_recipient_test_instant_needs_email_setup() -> None:
+    result = runner.invoke(app, ["recipient", "test", "1", "--instant"])
+    assert result.exit_code == 1

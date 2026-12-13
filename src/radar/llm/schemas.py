@@ -39,3 +39,15 @@ class ChangeClassification(_Strict):
     evidence_quote: str
     evidence_side: Literal["added", "removed"]
     is_announcement: bool
+
+
+class Relevance(_Strict):
+    overlap: float  # 0 to 1: how much the event touches the user's product, per the profile
+    reason: str  # one line, "why it matters to you", grounded in the profile
+    matched_profile_terms: list[str]  # profile terms the reason relies on, as written there
+
+
+class EmailSummary(_Strict):
+    headline: str
+    summary: str  # at most 60 words
+    why_it_matters: str  # at most 25 words

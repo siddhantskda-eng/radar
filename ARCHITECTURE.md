@@ -117,12 +117,12 @@ radar/
     mail/
       content.py            # what an email says, as plain data built from stored fields
       render.py             # Jinja2 -> HTML (inline styles) + text
-      templates/            # digest.html, confirm.html, *.txt, _layout.html, _macros.html (instant.html: step 6)
+      templates/            # digest.html, confirm.html, *.txt, _layout.html, _macros.html, instant.html, _text.txt
       mailer.py             # signed links, deliver + send log, default_mailer / mailer_problem
       transport.py          # SMTP (Resend in step 8; Postmark, SES, SendGrid P1)
       tokens.py             # signed, expiring link tokens
     links/
-      app.py                # FastAPI: /c, /u, /u/one-click (/f, /m: step 6); `radar links` serves it
+      app.py                # FastAPI: /c, /u, /u/one-click, /f, /m; `radar links` serves it
     profile/
       store.py              # load, save, version profile.md
     db/
@@ -163,7 +163,7 @@ class Stage(Protocol):
 4. Progress goes to `run_stage` every second; the UI polls it.
 5. Failed items are retried twice with backoff, then marked `failed`; the run continues.
 6. Cancel sets `run.cancel_requested`; stages check it between items.
-7. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and the owner gets one warning email per month. Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available.
+7. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, cluster embeddings, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and the owner gets one warning email per month. Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available.
 
 **Schedules (`scheduler.py`)**
 
@@ -320,17 +320,17 @@ score = min(100, round(100 * raw * feedback_factor))
 - `type_weight` 0 to 3 from the current `profile_version.weights_json` (the single source of truth, edited on the Profile page; `config.weights` only seeds the first profile version). 0 means the event is stored but never emailed: notify checks the weight explicitly, because the other terms alone can reach about 65.
 - `overlap` and `reason` come from the `Relevance` schema, comparing the event to the current `profile.md`.
 - `novelty` = 1.0 if no other event of the same type for this competitor was first seen in the 30 days before this event's `first_seen_at`, 0.5 otherwise. The event itself is excluded, so rescoring after a merge does not change its novelty.
-- **Rescoring scope.** A profile save creates a new `profile_version`; the stage then rescores only events first seen or updated in the last 30 days, not the whole history. Rescoring can move an event into or out of the digest, but only events within `alerts.instant_max_age_hours` (default 48) of `first_seen_at` can go out as instant alerts.
-- `feedback_factor` (P1) = clamp(1 + 0.1 × (👍 − 👎) for this competitor and type over 90 days, 0.5, 1.3).
+- **Rescoring scope.** A profile save creates a new `profile_version`; the stage then rescores only events first seen or updated in the last 30 days (`scoring.rescore_days`), not the whole history. Events never scored (for example, left by a budget stop) are scored whatever their age. Rescoring can move an event into or out of the digest, but only events within `alerts.instant_max_age_hours` (default 48) of `first_seen_at` can go out as instant alerts.
+- `feedback_factor` (P1) = clamp(1 + 0.1 × (👍 − 👎) for this competitor and type over 90 days, 0.5, 1.3). Until then it is 1.0: feedback is recorded but does not change scores.
 - Weights live in `config.scoring`; `score_parts` stores each term for the UI breakdown.
 
 ## Notification (`stages/notify.py` and `mail/`)
 
-**Instant path** (end of every run):
+**Instant path** (end of every run, before any digest due in the same run, so the digest lists what the alerts did not):
 
-1. Select events with `score ≥ recipient.instant_threshold`, type weight > 0, `catch_up = false`, `first_seen_at` within `alerts.instant_max_age_hours`, not muted for the recipient, and not yet in any `email_event` row of kind instant for that recipient.
+1. Select events with `score ≥ recipient.instant_threshold`, type weight > 0, `catch_up = false`, `first_seen_at` within `alerts.instant_max_age_hours`, not flagged noise, not muted for the recipient, and not yet in any `email_event` row for that recipient (instant or digest).
 2. Respect the daily cap per recipient, counted in **events** (not emails) per local day in the recipient's time zone. Overflow events wait for the next digest. If the recipient's digest is off, overflow events are held and go first in the next local day's instant alerts (oldest first, within that day's cap, ignoring the max-age rule for held events). The email that reaches the cap carries the cap notice.
-3. Group up to 3 events per email; generate `EmailSummary` for each event (balanced tier) if not already stored.
+3. Group up to 3 events per email; generate `EmailSummary` for each event (balanced tier, else small) unless one is stored for the event's current `updated_at`. Without a model, or when the budget is spent, the event's own summary and reason are used, so the alert still goes out.
 4. Render HTML and text, send, then insert `email_send` and `email_event` rows in one transaction after the transport accepts the message. A crash before insert means at most one resend on the next run, which is detected by the provider message id when available.
 
 **Digest path** (the `notify` stage at the end of every run; the scheduler tick in step 8 runs it too; until then `radar stage notify` sends due digests):
@@ -343,7 +343,7 @@ score = min(100, round(100 * raw * feedback_factor))
 
 **First (catch-up) digest.** When a recipient is confirmed, `recipient.first_digest_pending` is set. Once every approved source of an active competitor has been fetched since the confirmation, no change waits for classification and no candidate waits for clustering, notify sends a one-off digest (kind `digest`, slot `first:<confirmed_at>`, flagged first) with every event of score ≥ the digest floor first seen in the last `baseline.catch_up_days`, including catch-up events, then clears the flag. It is sent even when empty, so a new recipient knows alerts work. Regular digests wait until it has gone out, then continue on schedule. A recipient whose digest is off gets no first digest until digests are turned on.
 
-**Until step 6.** The interim `cluster` stage (version 0) makes one event per candidate, without merging or embeddings; events have no score yet, so digests include unscored events and order them by date after any scored ones. The step-6 cluster stage only picks up candidates without an event, so nothing is clustered twice.
+**Clustering is linked, not repeated.** `candidate_event.event_id` records the event each candidate went into, including a same-URL merge that adds no `event_source` row. The cluster stage picks up only candidates without an event, and the first digest waits until none is left.
 
 **System emails.** Budget warnings and the broken-sources notice go to the recipient with `is_owner = true` (the first confirmed recipient, changeable on the Alerts page). The broken-sources notice is part of the owner's next digest; if the owner's digest is off, it is sent as a weekly system email.
 
@@ -359,7 +359,7 @@ No GET request changes state. Email security scanners (Outlook Safe Links, corpo
 | `/u/{token}` | GET shows page, POST applies | Unsubscribe |
 | `/u/one-click/{token}` | POST | RFC 8058 one-click unsubscribe, no page |
 
-Links use `public_base_url`. On localhost the links only work on the same machine; the UI offers the same actions. Confirm and unsubscribe tokens carry the recipient's address as their target and are refused if it no longer matches, because SQLite can reuse the id of a removed recipient. Pages send `Referrer-Policy: no-referrer`, a strict CSP and `X-Frame-Options: DENY`, since tokens are in the URL. Confirm links expire after 7 days.
+Links use `public_base_url`. On localhost the links only work on the same machine; the UI offers the same actions. Every token carries the recipient's address in its target (feedback: `<address>|<event_id>:<±1>`, mute: `<address>|<competitor_id>:<type>`) and is refused if it no longer matches, because SQLite can reuse the id of a removed recipient. The mute page's result has an Undo button. Pages send `Referrer-Policy: no-referrer`, a strict CSP and `X-Frame-Options: DENY`, since tokens are in the URL. Confirm links expire after 7 days.
 
 **Headers.** `From: "<sender.name> via Radar" <alerts@your-domain>`, `Reply-To` sender contact, `List-Unsubscribe: <https://.../u/one-click/{token}>, <mailto:...>`, `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, `Message-ID` on your domain. No open or click tracking. Messages are serialized with a 998-character line limit and sent as bytes; with the default 78, Python RFC 2047-encodes the long one-click URL and mail clients can no longer use it.
 

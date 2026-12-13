@@ -72,6 +72,8 @@ class Backend(Protocol):
         self, *, model: str, instructions: str, input: str, schema: type[T], cache_key: str
     ) -> tuple[T, Usage]: ...
 
+    async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]: ...
+
     async def aclose(self) -> None: ...
 
 
@@ -114,6 +116,12 @@ class OpenAIBackend:
         if parsed is None:
             raise LLMIncomplete("no structured output in the answer", usage=usage)
         return parsed, usage
+
+    async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]:
+        response = await self._client.embeddings.create(model=model, input=texts)
+        vectors = [d.embedding for d in sorted(response.data, key=lambda d: d.index)]
+        tokens = int(getattr(response.usage, "prompt_tokens", 0) or 0)
+        return vectors, Usage(input_tokens=tokens)
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -169,10 +177,10 @@ class LLM:
                     cache_key=prompt.id,
                 )
             except LLMError as exc:
-                self._record(stage, model, prompt, exc.usage, started)
+                self._record(stage, model, prompt.id, exc.usage, started)
                 raise
             except ValidationError as exc:
-                self._record(stage, model, prompt, Usage(), started)
+                self._record(stage, model, prompt.id, Usage(), started)
                 if attempt == 2:
                     raise LLMIncomplete(f"answer did not match the schema: {exc}") from exc
                 log.info("llm_schema_retry", stage=stage, errors=exc.error_count())
@@ -181,9 +189,26 @@ class LLM:
                     f"{exc}\nAnswer again, following the format exactly."
                 )
                 continue
-            self._record(stage, model, prompt, usage, started)
+            self._record(stage, model, prompt.id, usage, started)
             return result
         raise AssertionError("unreachable")
+
+    @property
+    def can_embed(self) -> bool:
+        return bool(self.settings.models.embedding)
+
+    async def embed(self, texts: list[str], *, stage: str) -> list[list[float]]:
+        """Embedding vectors for `texts`, in order. Budget-checked and logged like parse."""
+        model = self.settings.models.embedding
+        if not model:
+            raise LLMNotConfigured("models.embedding is not set in config.yaml")
+        if not texts:
+            return []
+        self.check_budget()
+        started = time.monotonic()
+        vectors, usage = await self.backend.embed(model=model, texts=texts)
+        self._record(stage, model, "embedding", usage, started)
+        return vectors
 
     # --- budget and cost --------------------------------------------------------------------
 
@@ -229,7 +254,9 @@ class LLM:
             + usage.output_tokens * price.output
         ) / 1_000_000
 
-    def _record(self, stage: str, model: str, prompt: Prompt, usage: Usage, started: float) -> None:
+    def _record(
+        self, stage: str, model: str, prompt_version: str, usage: Usage, started: float
+    ) -> None:
         cost = self.cost(model, usage)
         if model not in self.settings.prices_usd_per_1m_tokens:
             log.warning("llm_price_missing", model=model)
@@ -239,7 +266,7 @@ class LLM:
                     run_id=self.run_id,
                     stage=stage,
                     model=model,
-                    prompt_version=prompt.id,
+                    prompt_version=prompt_version,
                     input_tokens=usage.input_tokens,
                     cached_input_tokens=usage.cached_input_tokens,
                     output_tokens=usage.output_tokens,

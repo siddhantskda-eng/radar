@@ -334,12 +334,18 @@ def recipient_owner(recipient_id: int) -> None:
 
 
 @recipient_app.command("test")
-def recipient_test(recipient_id: int) -> None:
-    """Email a test digest to a confirmed recipient."""
+def recipient_test(
+    recipient_id: int,
+    instant: Annotated[
+        bool, typer.Option("--instant", help="Send a test instant alert instead of a digest")
+    ] = False,
+) -> None:
+    """Email a test digest (or instant alert) to a confirmed recipient."""
     settings = _load_settings()
     engine = _open(settings)
+    send = pipeline.send_test_instant if instant else pipeline.send_test_digest
     try:
-        subject = pipeline.send_test_digest(engine, settings, recipient_id)
+        subject = send(engine, settings, recipient_id)
     except (repo.RepoError, MailerNotConfigured, TransportError) as exc:
         raise _fail(str(exc)) from exc
     typer.echo(f"Sent: {subject}")

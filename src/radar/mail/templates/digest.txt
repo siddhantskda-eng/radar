@@ -1,3 +1,4 @@
+{% from "_text.txt" import event_text %}
 {{ subject }}
 {% if c.test %}
 
@@ -18,14 +19,7 @@ No new updates worth your time this period.
 TOP UPDATES
 {% for e in c.top %}
 
-{{ e.competitor }} | {{ type_label[e.event_type] }} | {{ e.date_label }}
-{{ e.title }}
-{{ e.summary }}
-{% if e.reason %}Why it matters: {{ e.reason }}
-{% endif %}
-{% if e.evidence_removed %}Removed: {% endif %}"{{ e.evidence_quote }}"
-Source ({{ e.source_name }}): {{ e.url }}
-{% endfor %}
+{{ event_text(e, type_label) }}{% endfor %}
 {% endif %}
 {% if c.groups %}
 

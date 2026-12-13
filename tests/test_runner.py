@@ -147,5 +147,40 @@ def test_background_run_finishes(engine: Engine, tmp_path: Path) -> None:
         "detect",
         "classify",
         "cluster",
+        "score",
         "notify",
     ]
+
+
+class SerialStage(FakeStage):
+    """Records overlap: items sharing a serial key must never run at the same time."""
+
+    def __init__(self, keys: list[str]) -> None:
+        super().__init__(keys)
+        self.running: dict[str, int] = {}
+        self.overlap: list[str] = []
+        self.concurrent_groups = 0
+
+    def serial_key(self, item_key: str) -> str:
+        return item_key.split("-")[0]
+
+    async def process(self, item_key: str, ctx: StageContext) -> StageResult:
+        group = self.serial_key(item_key)
+        if self.running.get(group):
+            self.overlap.append(item_key)
+        self.running[group] = self.running.get(group, 0) + 1
+        self.concurrent_groups = max(
+            self.concurrent_groups, sum(1 for v in self.running.values() if v)
+        )
+        await asyncio.sleep(0.01)
+        self.running[group] -= 1
+        self.processed.append(item_key)
+        return StageResult(ok=True)
+
+
+def test_serial_key_runs_a_group_in_order_one_at_a_time(engine: Engine, tmp_path: Path) -> None:
+    stage = SerialStage(["a-1", "b-1", "a-2", "a-3", "b-2"])
+    assert execute(engine, tmp_path, stage, new_run(engine)) is RunStatus.DONE
+    assert stage.overlap == []
+    assert [k for k in stage.processed if k.startswith("a")] == ["a-1", "a-2", "a-3"]
+    assert stage.concurrent_groups == 2  # different keys still run side by side

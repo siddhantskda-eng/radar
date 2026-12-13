@@ -242,6 +242,8 @@ class CandidateEvent(SQLModel, table=True):
     effective_date: date | None = None
     prompt_version: str
     created_at: datetime = _ts()
+    # Set by the cluster stage: the event this candidate became or merged into.
+    event_id: int | None = _fk_opt("event.id")
 
 
 class Event(SQLModel, table=True):
@@ -261,6 +263,7 @@ class Event(SQLModel, table=True):
     score: int | None = Field(default=None, index=True)
     reason: str | None = None
     score_parts_json: str | None = None
+    scored_at: datetime | None = _ts_opt()  # rescored when updated_at passes this
     profile_version_id: int | None = _fk_opt("profile_version.id", index=False)
     email_summary_json: str | None = None
     catch_up: bool = False
@@ -356,6 +359,21 @@ class Feedback(SQLModel, table=True):
     value: int
     via: FeedbackVia = _enum(FeedbackVia)
     created_at: datetime = _ts()
+
+
+class HeldEvent(SQLModel, table=True):
+    """An instant alert held back by the daily cap for a recipient whose digest is off.
+    Held events go first in the next local day's instant alerts."""
+
+    __tablename__ = "held_event"
+
+    recipient_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("recipient.id", ondelete="CASCADE"), primary_key=True)
+    )
+    event_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("event.id", ondelete="CASCADE"), primary_key=True)
+    )
+    held_at: datetime = _ts()
 
 
 # --- Email log ---------------------------------------------------------------------------

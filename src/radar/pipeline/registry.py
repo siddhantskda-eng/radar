@@ -1,4 +1,4 @@
-"""The ordered list of stages a run executes. Step 6 adds score between cluster and notify."""
+"""The ordered list of stages a run executes."""
 
 from __future__ import annotations
 
@@ -8,10 +8,18 @@ from radar.stages.cluster import ClusterStage
 from radar.stages.detect import DetectStage
 from radar.stages.fetch import FetchStage
 from radar.stages.notify import NotifyStage
+from radar.stages.score import ScoreStage
 
 
 def default_stages() -> list[Stage]:
-    return [FetchStage(), DetectStage(), ClassifyStage(), ClusterStage(), NotifyStage()]
+    return [
+        FetchStage(),
+        DetectStage(),
+        ClassifyStage(),
+        ClusterStage(),
+        ScoreStage(),
+        NotifyStage(),
+    ]
 
 
 def stage_named(name: str) -> Stage:

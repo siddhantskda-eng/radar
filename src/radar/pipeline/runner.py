@@ -7,6 +7,8 @@ Behaviour (ARCHITECTURE.md, "Runner behaviour"):
 - an item whose `process` raises is retried twice with backoff, then marked failed;
 - `run.cancel_requested` is checked before each item starts;
 - the run lock's heartbeat is refreshed in the background while the run lasts;
+- a stage with a `serial_key(item_key)` method runs items sharing a key one at a time,
+  in `pending()` order (cluster: one competitor at a time);
 - a stage that needs the LLM is skipped, with a note, when no LLM is configured;
 - budget guard: once the LLM client raises `BudgetExceeded`, no new item of that stage
   starts, unfinished items stay pending for a later run, later LLM stages are skipped,
@@ -202,7 +204,21 @@ class Runner:
                     progress.failed += 1
                 self._update_stage_row(stage_row_id, progress)
 
-        await asyncio.gather(*(one(k) for k in todo))
+        serial_key = getattr(stage, "serial_key", None)
+        if serial_key is None:
+            await asyncio.gather(*(one(k) for k in todo))
+        else:
+            # Items sharing a key (e.g. a competitor) run one at a time, in pending order;
+            # different keys still run concurrently.
+            chains: dict[str, list[str]] = {}
+            for key in todo:
+                chains.setdefault(str(serial_key(key)), []).append(key)
+
+            async def chain(keys: list[str]) -> None:
+                for key in keys:
+                    await one(key)
+
+            await asyncio.gather(*(chain(keys) for keys in chains.values()))
         cancelled = self._cancel_requested(ctx.run_id)
         if progress.budget_note is not None:
             final = RunStatus.STOPPED_BUDGET

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import Engine
 
 from radar.llm.client import LLM, Usage
-from radar.llm.schemas import ChangeClassification, Entities
+from radar.llm.schemas import ChangeClassification, EmailSummary, Entities, Relevance
 from radar.settings import Settings
 
 T = TypeVar("T", bound=BaseModel)
@@ -19,16 +21,67 @@ Answer = BaseModel | dict[str, Any] | Exception
 Responder = Callable[[str], Answer]
 
 
+def relevance(**overrides: Any) -> Relevance:
+    data: dict[str, Any] = {
+        "overlap": 0.8,
+        "reason": "They launched payouts; you list marketplace payouts as a key feature.",
+        "matched_profile_terms": ["marketplace payouts"],
+    }
+    data.update(overrides)
+    return Relevance(**data)
+
+
+def email_summary(**overrides: Any) -> EmailSummary:
+    data: dict[str, Any] = {
+        "headline": "Launched Stripe Connect integration",
+        "summary": "Acme added Stripe Connect so marketplaces can split payouts.",
+        "why_it_matters": "Overlaps with your marketplace payouts feature.",
+    }
+    data.update(overrides)
+    return EmailSummary(**data)
+
+
+DIMENSIONS = 64
+
+
+def bag_of_words(text: str) -> list[float]:
+    """A deterministic stand-in for embeddings: hashed word counts. Texts sharing most
+    words have a high cosine similarity; unrelated texts a low one."""
+    vector = [0.0] * DIMENSIONS
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vector[int(hashlib.md5(word.encode()).hexdigest(), 16) % DIMENSIONS] += 1.0
+    return vector
+
+
 @dataclass
 class FakeBackend:
+    """`responder` answers classification; relevance and email summaries have defaults
+    that `answers` can override per schema."""
+
     responder: Responder
     usage: Usage = field(default_factory=lambda: Usage(1000, 200, 100))
     calls: list[dict[str, str]] = field(default_factory=list)
     closed: bool = False
+    answers: dict[type[BaseModel], Responder] = field(default_factory=dict)
+    embed_calls: list[list[str]] = field(default_factory=list)
+    other_calls: list[dict[str, str]] = field(default_factory=list)  # relevance, summaries
 
     async def parse(
         self, *, model: str, instructions: str, input: str, schema: type[T], cache_key: str
     ) -> tuple[T, Usage]:
+        if schema is not ChangeClassification:
+            self.other_calls.append(
+                {"schema": schema.__name__, "model": model, "instructions": instructions,
+                 "input": input}
+            )  # fmt: skip
+            defaults: dict[type[BaseModel], Responder] = {
+                Relevance: lambda _: relevance(),
+                EmailSummary: lambda _: email_summary(),
+            }
+            answer = {**defaults, **self.answers}[schema](input)
+            if isinstance(answer, Exception):
+                raise answer
+            return schema.model_validate(answer.model_dump()), self.usage  # type: ignore[union-attr]
         self.calls.append({"model": model, "input": input, "cache_key": cache_key})
         answer = self.responder(input)
         if isinstance(answer, Exception):
@@ -37,6 +90,10 @@ class FakeBackend:
             # Validated like the SDK does, so a bad dict raises pydantic's ValidationError.
             return schema.model_validate(answer), self.usage
         return schema.model_validate(answer.model_dump()), self.usage
+
+    async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]:
+        self.embed_calls.append(list(texts))
+        return [bag_of_words(t) for t in texts], Usage(10 * len(texts), 0, 0)
 
     async def aclose(self) -> None:
         self.closed = True
