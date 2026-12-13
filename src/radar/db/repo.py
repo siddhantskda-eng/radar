@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -10,10 +11,12 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
 
-from radar.db.models import Change, Competitor, Event, FeedItem, Source
+from radar.db.models import CandidateEvent, Change, Competitor, Event, FeedItem, Source
 from radar.db.types import utcnow
 from radar.enums import (
+    ChangeOutcome,
     CompetitorStatus,
+    EventType,
     FetchMethod,
     Priority,
     SourceKind,
@@ -260,6 +263,19 @@ class ChangeRow:
     source: Source
     competitor: Competitor
     feed_item: FeedItem | None
+    candidate: CandidateEvent | None = None
+
+    @property
+    def dropped(self) -> bool:
+        """Classify judged it noise or found no evidence for it."""
+        return self.change.outcome in DROPPED_OUTCOMES
+
+    @property
+    def entities(self) -> dict[str, list[str]]:
+        if self.candidate is None:
+            return {}
+        data: dict[str, list[str]] = json.loads(self.candidate.entities_json or "{}")
+        return {k: v for k, v in data.items() if v}
 
     @property
     def is_removal(self) -> bool:
@@ -267,7 +283,10 @@ class ChangeRow:
 
     @property
     def title(self) -> str:
-        """A one-line headline: the feed item's title, else the first changed line."""
+        """A one-line headline: the classified title, else the feed item's title, else the
+        first changed line."""
+        if self.candidate is not None:
+            return self.candidate.title
         if self.feed_item is not None and self.feed_item.title:
             return self.feed_item.title
         if self.is_removal:
@@ -288,6 +307,9 @@ class ChangeRow:
         return self.change.detected_at
 
 
+DROPPED_OUTCOMES = (ChangeOutcome.NOISE, ChangeOutcome.NO_EVIDENCE)
+
+
 def list_changes(
     session: Session,
     *,
@@ -296,15 +318,25 @@ def list_changes(
     until: datetime | None = None,
     search: str | None = None,
     include_catch_up: bool = True,
+    event_types: list[EventType] | None = None,
+    include_dropped: bool = False,
     limit: int = 500,
 ) -> list[ChangeRow]:
-    """Changes newest first, with their source, competitor and feed item."""
+    """Changes newest first, with their source, competitor, feed item and classification.
+
+    Changes classify dropped (noise, no evidence) are hidden unless `include_dropped`.
+    `event_types` keeps only changes classified as one of those types."""
     query = (
         select(Change, Source, Competitor, FeedItem)
         .join(Source, col(Source.id) == Change.source_id)
         .join(Competitor, col(Competitor.id) == Source.competitor_id)
         .join(FeedItem, col(FeedItem.id) == Change.feed_item_id, isouter=True)
+        .join(CandidateEvent, col(CandidateEvent.change_id) == Change.id, isouter=True)
     )
+    if not include_dropped:
+        query = query.where(col(Change.outcome).not_in(DROPPED_OUTCOMES))
+    if event_types:
+        query = query.where(col(CandidateEvent.event_type).in_(event_types))
     if competitor_ids:
         query = query.where(col(Competitor.id).in_(competitor_ids))
     if since is not None:
@@ -320,10 +352,26 @@ def list_changes(
                 col(Change.added_text).ilike(like),
                 col(Change.removed_text).ilike(like),
                 col(FeedItem.title).ilike(like),
+                col(CandidateEvent.title).ilike(like),
+                col(CandidateEvent.summary).ilike(like),
             )
         )
     rows = session.exec(query.order_by(col(Change.detected_at).desc()).limit(limit)).all()
-    result = [ChangeRow(change=c, source=s, competitor=comp, feed_item=f) for c, s, comp, f in rows]
+    # sqlmodel's select() takes at most four entities, so candidates come in a second query.
+    candidates = {
+        ce.change_id: ce
+        for ce in session.exec(
+            select(CandidateEvent).where(
+                col(CandidateEvent.change_id).in_([c.id for c, *_ in rows])
+            )
+        ).all()
+    }
+    result = [
+        ChangeRow(
+            change=c, source=s, competitor=comp, feed_item=f, candidate=candidates.get(c.id or 0)
+        )
+        for c, s, comp, f in rows
+    ]
     return sorted(result, key=lambda r: r.when, reverse=True)
 
 

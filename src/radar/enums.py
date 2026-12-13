@@ -129,8 +129,19 @@ class RunStatus(StrEnum):
     STOPPED_BUDGET = "stopped_budget"
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
+    SKIPPED = "skipped"  # a stage only: it could not run (for example, no OpenAI key)
 
 
 class ItemStatus(StrEnum):
     DONE = "done"
     FAILED = "failed"
+
+
+class ChangeOutcome(StrEnum):
+    """What classify made of a change."""
+
+    PENDING = "pending"  # not classified yet
+    EVENT = "event"  # a candidate event was saved
+    NOISE = "noise"  # the model judged it not worth reporting
+    NO_EVIDENCE = "no_evidence"  # the quote was not found in the text, so it was dropped
+    REFUSED = "refused"  # the model refused

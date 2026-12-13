@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sqlalchemy import Engine
 from sqlmodel import Session
@@ -13,6 +13,9 @@ from sqlmodel import Session
 from radar.db.models import Run
 from radar.settings import Settings
 from radar.sources.web.fetcher import Fetcher
+
+if TYPE_CHECKING:
+    from radar.llm.client import LLM
 
 
 @dataclass
@@ -23,6 +26,7 @@ class StageContext:
     params: dict[str, Any]
     fetcher: Fetcher
     now: Callable[[], datetime]
+    llm: LLM | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,7 @@ class StageResult:
 class Stage(Protocol):
     name: str
     version: str
+    needs_llm: bool  # skipped, with a note, when no LLM is configured
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
         """Item keys this run should process. Keys already done for this version are skipped

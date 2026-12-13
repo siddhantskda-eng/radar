@@ -148,8 +148,11 @@ class ModelsConfig(_Section):
 
 
 class TokenPrice(_Section):
+    """USD per 1M tokens. `cached_input` defaults to the input price when not given."""
+
     input: float = Field(ge=0)
     output: float = Field(0, ge=0)
+    cached_input: float | None = Field(None, ge=0)
 
 
 class LimitsConfig(_Section):

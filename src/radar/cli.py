@@ -206,8 +206,12 @@ def _report_run(engine: Engine, run_id: int) -> None:
     progress = pipeline.run_progress(engine, run_id)
     assert progress is not None
     for row in progress.stages:
-        typer.echo(f"{row.stage:<10} {row.done}/{row.total} done, {row.failed} failed")
-    typer.echo(f"Run {run_id}: {progress.run.status.value}")
+        line = f"{row.stage:<10} {row.done}/{row.total} done, {row.failed} failed"
+        if row.note:
+            line += f" ({row.note})"
+        typer.echo(line)
+    cost = f", OpenAI cost ${progress.run.cost_usd:.4f}" if progress.run.cost_usd else ""
+    typer.echo(f"Run {run_id}: {progress.run.status.value}{cost}")
     if progress.run.error:
         typer.echo(progress.run.error, err=True)
     if progress.run.status in (RunStatus.FAILED, RunStatus.PARTIAL):

@@ -106,7 +106,8 @@ def test_events_page_lists_changes_and_shows_detail(tmp_path: Path) -> None:
     at = AppTest.from_file(EVENTS, default_timeout=30).run()
     assert not at.exception
     df = at.dataframe[0].value
-    assert list(df["Change"]) == ["Pro plan: $39 per month"]
+    assert list(df["Event"]) == ["Pro plan: $39 per month"]
+    assert list(df["Type"]) == ["Not classified"]
     assert list(df["Source"]) == ["Pricing"]
     assert "1 changes from 1 competitors" in page_text(at)
     assert "Select a change" in page_text(at)
@@ -123,3 +124,49 @@ def test_events_page_empty_state_offers_run_now(tmp_path: Path) -> None:
     assert not at.exception
     assert "No changes yet" in page_text(at)
     assert any(b.label == "Run now" for b in at.button)
+
+
+def test_events_page_shows_type_summary_and_evidence(tmp_path: Path) -> None:
+    from radar.db.models import CandidateEvent, Change
+    from radar.enums import ChangeOutcome, EventType
+
+    engine = open_db(tmp_path / "data" / "radar.db")
+    with Session(engine) as s:
+        c = repo.add_competitor(s, name="Acme", domain="acme.io")
+        assert c.id is not None
+        src = repo.add_source(
+            s, competitor_id=c.id, url="https://acme.io/pricing", kind=SourceKind.PRICING,
+            method=FetchMethod.PAGE, label=SourceLabel.PRICING,
+        )  # fmt: skip
+        assert src.id is not None
+        kept = Change(source_id=src.id, added_text="Pro plan: $39 per month",
+                      removed_text="Pro plan: $29 per month", size=2,
+                      outcome=ChangeOutcome.EVENT)  # fmt: skip
+        noise = Change(source_id=src.id, added_text="Menu: Docs", size=4,
+                       outcome=ChangeOutcome.NOISE)  # fmt: skip
+        s.add_all([kept, noise])
+        s.commit()
+        assert kept.id is not None
+        s.add(
+            CandidateEvent(
+                change_id=kept.id,
+                event_type=EventType.PRICING,
+                title="Raised Pro plan to $39 a month",
+                summary="The Pro plan now costs $39 a month, up from $29.",
+                evidence_quote="Pro plan: $39 per month",
+                prompt_version="classify.v1",
+            )
+        )
+        s.commit()
+
+    at = AppTest.from_file(EVENTS, default_timeout=30).run()
+    assert not at.exception
+    df = at.dataframe[0].value
+    assert list(df["Type"]) == ["Pricing"]
+    assert list(df["Event"]) == ["Raised Pro plan to $39 a month"]
+    assert list(df["Summary"]) == ["The Pro plan now costs $39 a month, up from $29."]
+
+    show_dropped = next(t for t in at.toggle if t.label == "Show dropped")
+    show_dropped.set_value(True).run()
+    df = at.dataframe[0].value
+    assert sorted(df["Type"]) == ["Dropped: noise", "Pricing"]

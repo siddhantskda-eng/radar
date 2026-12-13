@@ -41,7 +41,7 @@ models:
   embedding: null
 
 # USD per 1M tokens, keyed by model ID, for example:
-#   <model-id>: {input: 0.0, output: 0.0}
+#   <model-id>: {input: 0.0, cached_input: 0.0, output: 0.0}
 prices_usd_per_1m_tokens: {}
 
 limits: {max_usd_per_run: 2, max_usd_per_month: 25, concurrency: 8, per_host_rps: 1, max_competitors: 10}

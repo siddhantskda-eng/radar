@@ -26,6 +26,7 @@ from sqlmodel import Field, SQLModel
 
 from radar.db.types import UTCDateTime, utcnow
 from radar.enums import (
+    ChangeOutcome,
     CompetitorStatus,
     DigestFrequency,
     EmailKind,
@@ -215,6 +216,7 @@ class Change(SQLModel, table=True):
     removed_text: str = ""
     size: int = 0
     catch_up: bool = False
+    outcome: ChangeOutcome = _enum(ChangeOutcome, ChangeOutcome.PENDING)
     detected_at: datetime = _ts(index=True)
 
 
@@ -426,6 +428,7 @@ class RunStage(SQLModel, table=True):
     total: int = 0
     done: int = 0
     failed: int = 0
+    note: str | None = None
     started_at: datetime = _ts()
     finished_at: datetime | None = _ts_opt()
 

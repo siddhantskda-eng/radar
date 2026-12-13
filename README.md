@@ -5,9 +5,10 @@ change, a partnership, a campaign, a hiring push or a new market. Radar watches 
 sources you approve, detects real changes, groups duplicates into one event, scores each
 event against your own product, and emails a short brief with the evidence.
 
-> Status: early development (build steps 1 and 2 of 9: skeleton, database, `radar doctor`;
-> competitors, sources, fetching with baseline, run lock, Competitors page; step 3: change
-> detection with the cosmetic filter, Events page listing raw changes).
+> Status: early development, build steps 1 to 4 of 9: skeleton, database, `radar doctor`;
+> competitors, sources, fetching with baseline, run lock, Competitors page; change detection
+> with the cosmetic filter; OpenAI classification with the evidence check and budget guard,
+> and an Events page with types and summaries.
 > See [PRD.md](PRD.md), [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Quick start
@@ -22,9 +23,14 @@ uv run radar doctor                         # checks your setup
 
 uv run radar competitor add Acme acme.io --priority high
 uv run radar source add 1 https://acme.io/changelog --type changelog
-uv run radar run                            # fetches sources that are due
+uv run radar run                            # fetches due sources, detects and classifies changes
 uv run radar ui                             # web UI at http://localhost:8501
 ```
+
+Classification needs `OPENAI_API_KEY` in `.env`, `models.small` and its price in
+`config.yaml`. Without them, runs still fetch and detect changes and skip classification
+with a note; the changes are classified on the first run after you add them. Runs stop
+OpenAI calls at `limits.max_usd_per_run` and `limits.max_usd_per_month`.
 
 ## Development
 

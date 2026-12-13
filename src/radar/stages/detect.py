@@ -41,6 +41,7 @@ class _Snapshots:
 class DetectStage:
     name = "detect"
     version = "1"
+    needs_llm = False
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
         # Every snapshot except each source's first (the baseline) has a predecessor to diff.

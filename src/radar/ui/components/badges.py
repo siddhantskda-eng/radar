@@ -6,13 +6,24 @@ from datetime import datetime
 from html import escape
 
 from radar.db.types import utcnow
-from radar.enums import Priority, SourceStatus
+from radar.enums import EventType, Priority, SourceStatus
 
 PRIORITY_COLORS = {
     Priority.HIGH: ("#FEE2E2", "#991B1B"),
     Priority.NORMAL: ("#F1F5F9", "#334155"),
     Priority.LOW: ("#F3F4F6", "#4B5563"),
 }
+TYPE_COLORS = {
+    EventType.FEATURE: ("#E0E7FF", "#3730A3"),
+    EventType.PARTNERSHIP: ("#DCFCE7", "#166534"),
+    EventType.PRICING: ("#FEF3C7", "#92400E"),
+    EventType.CAMPAIGN: ("#FCE7F3", "#9D174D"),
+    EventType.EXPANSION: ("#E0F2FE", "#075985"),
+    EventType.FUNDING: ("#EDE9FE", "#5B21B6"),
+    EventType.HIRING: ("#F1F5F9", "#334155"),
+    EventType.OTHER: ("#F3F4F6", "#4B5563"),
+}
+TYPE_LABELS = {t: t.value.capitalize() for t in EventType}
 HEALTH_COLORS = {"green": "#15803D", "amber": "#B45309", "grey": "#6B7280"}
 HEALTH_LABELS = {
     "green": "All sources OK",
@@ -60,6 +71,11 @@ def pill(text: str, background: str, color: str) -> str:
 def priority_pill(priority: Priority) -> str:
     bg, fg = PRIORITY_COLORS[priority]
     return pill(priority.value.capitalize(), bg, fg)
+
+
+def type_pill(event_type: EventType) -> str:
+    bg, fg = TYPE_COLORS[event_type]
+    return pill(TYPE_LABELS[event_type], bg, fg)
 
 
 def health_dot(health: str) -> str:

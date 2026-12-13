@@ -6,7 +6,11 @@ Behaviour (ARCHITECTURE.md, "Runner behaviour"):
   `run_stage` row's counts are updated for the UI;
 - an item whose `process` raises is retried twice with backoff, then marked failed;
 - `run.cancel_requested` is checked before each item starts;
-- the run lock's heartbeat is refreshed in the background while the run lasts.
+- the run lock's heartbeat is refreshed in the background while the run lasts;
+- a stage that needs the LLM is skipped, with a note, when no LLM is configured;
+- budget guard: once the LLM client raises `BudgetExceeded`, no new item of that stage
+  starts, unfinished items stay pending for a later run, later LLM stages are skipped,
+  deterministic stages still run, and the run ends `stopped_budget`.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from sqlmodel import Session, select
 from radar.db.models import Run, RunStage, StageItem
 from radar.db.types import utcnow
 from radar.enums import ItemStatus, RunStatus
+from radar.llm.client import LLM, BudgetExceeded, LLMFactory, default_llm
 from radar.pipeline import lock
 from radar.settings import Settings
 from radar.sources.web.fetcher import Fetcher
@@ -47,11 +52,15 @@ def default_fetcher(settings: Settings) -> Fetcher:
     )
 
 
+NO_LLM_NOTE = "Skipped: no OpenAI API key or models.small set"
+
+
 @dataclass
 class _Progress:
     total: int
     done: int = 0
     failed: int = 0
+    budget_note: str | None = None
 
 
 class Runner:
@@ -62,6 +71,7 @@ class Runner:
         stages: Sequence[Stage],
         *,
         fetcher_factory: FetcherFactory = default_fetcher,
+        llm_factory: LLMFactory = default_llm,
         retry_backoff: float = 1.0,
         now: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -69,6 +79,7 @@ class Runner:
         self.settings = settings
         self.stages = list(stages)
         self.fetcher_factory = fetcher_factory
+        self.llm_factory = llm_factory
         self.retry_backoff = retry_backoff
         self.now = now
 
@@ -90,27 +101,53 @@ class Runner:
 
     async def _execute_stages(self, run_id: int) -> RunStatus:
         any_failed = False
-        async with self.fetcher_factory(self.settings) as fetcher:
-            with Session(self.engine) as session:
-                run = session.get(Run, run_id)
-                assert run is not None
-                params: dict[str, Any] = json.loads(run.params_json or "{}")
-            ctx = StageContext(
-                engine=self.engine,
-                settings=self.settings,
-                run_id=run_id,
-                params=params,
-                fetcher=fetcher,
-                now=self.now,
-            )
-            for stage in self.stages:
+        budget_note: str | None = None
+        llm = self._make_llm(run_id) if any(s.needs_llm for s in self.stages) else None
+        try:
+            async with self.fetcher_factory(self.settings) as fetcher:
+                with Session(self.engine) as session:
+                    run = session.get(Run, run_id)
+                    assert run is not None
+                    params: dict[str, Any] = json.loads(run.params_json or "{}")
+                ctx = StageContext(
+                    engine=self.engine,
+                    settings=self.settings,
+                    run_id=run_id,
+                    params=params,
+                    fetcher=fetcher,
+                    now=self.now,
+                    llm=llm,
+                )
+                for stage in self.stages:
+                    if self._cancel_requested(run_id):
+                        return RunStatus.CANCELLED
+                    if stage.needs_llm and llm is None:
+                        self._skip_stage(run_id, stage.name, NO_LLM_NOTE)
+                        continue
+                    if stage.needs_llm and llm is not None:
+                        skip = _budget_left(llm)
+                        if skip is not None:
+                            budget_note = budget_note or skip
+                            self._skip_stage(run_id, stage.name, skip)
+                            continue
+                    progress = await self._run_stage(stage, ctx)
+                    any_failed = any_failed or progress.failed > 0
+                    budget_note = budget_note or progress.budget_note
                 if self._cancel_requested(run_id):
                     return RunStatus.CANCELLED
-                progress = await self._run_stage(stage, ctx)
-                any_failed = any_failed or progress.failed > 0
-            if self._cancel_requested(run_id):
-                return RunStatus.CANCELLED
+        finally:
+            if llm is not None:
+                await llm.aclose()
+        if budget_note is not None:
+            return RunStatus.STOPPED_BUDGET
         return RunStatus.PARTIAL if any_failed else RunStatus.DONE
+
+    def _make_llm(self, run_id: int) -> LLM | None:
+        try:
+            return self.llm_factory(self.settings, self.engine, run_id)
+        except Exception as exc:
+            log.error("llm_setup_failed", error=f"{exc.__class__.__name__}: {exc}")
+            return None
 
     async def _run_stage(self, stage: Stage, ctx: StageContext) -> _Progress:
         with Session(self.engine) as session:
@@ -135,9 +172,17 @@ class Runner:
 
         async def one(key: str) -> None:
             async with semaphore:
-                if self._cancel_requested(ctx.run_id):
+                if progress.budget_note is not None or self._cancel_requested(ctx.run_id):
                     return
-                result, attempts, error = await self._process_with_retries(stage, key, ctx)
+                try:
+                    result, attempts, error = await self._process_with_retries(stage, key, ctx)
+                except BudgetExceeded as exc:
+                    # Not recorded: the item stays pending and runs when budget is available.
+                    progress.budget_note = f"Stopped: {exc}"
+                    log.warning(
+                        "budget_reached", run_id=ctx.run_id, stage=stage.name, error=str(exc)
+                    )
+                    return
                 ok = result is not None and result.ok
                 self._record_item(ctx.run_id, stage, key, ok, attempts, error)
                 if ok:
@@ -148,11 +193,13 @@ class Runner:
 
         await asyncio.gather(*(one(k) for k in todo))
         cancelled = self._cancel_requested(ctx.run_id)
-        if cancelled:
+        if progress.budget_note is not None:
+            final = RunStatus.STOPPED_BUDGET
+        elif cancelled:
             final = RunStatus.CANCELLED
         else:
             final = RunStatus.PARTIAL if progress.failed else RunStatus.DONE
-        self._update_stage_row(stage_row_id, progress, status=final)
+        self._update_stage_row(stage_row_id, progress, status=final, note=progress.budget_note)
         log.info("stage_finished", run_id=ctx.run_id, stage=stage.name, **progress.__dict__)
         return progress
 
@@ -163,6 +210,8 @@ class Runner:
         for attempt in range(1, ITEM_RETRIES + 2):
             try:
                 result = await stage.process(key, ctx)
+            except BudgetExceeded:
+                raise
             except Exception as exc:
                 error = f"{exc.__class__.__name__}: {exc}"
                 log.warning("item_error", stage=stage.name, item=key, attempt=attempt, error=error)
@@ -194,6 +243,7 @@ class Runner:
             if row is None:
                 row = RunStage(run_id=run_id, stage=stage)
             row.total, row.done, row.failed = total, 0, 0
+            row.note = None
             row.status = RunStatus.RUNNING
             row.started_at = self.now()
             session.add(row)
@@ -201,14 +251,26 @@ class Runner:
             assert row.id is not None
             return row.id
 
+    def _skip_stage(self, run_id: int, stage: str, note: str) -> None:
+        row_id = self._start_stage_row(run_id, stage, 0)
+        self._update_stage_row(row_id, _Progress(total=0), status=RunStatus.SKIPPED, note=note)
+        log.info("stage_skipped", run_id=run_id, stage=stage, note=note)
+
     def _update_stage_row(
-        self, row_id: int, progress: _Progress, *, status: RunStatus | None = None
+        self,
+        row_id: int,
+        progress: _Progress,
+        *,
+        status: RunStatus | None = None,
+        note: str | None = None,
     ) -> None:
         with Session(self.engine) as session:
             row = session.get(RunStage, row_id)
             if row is None:
                 return
             row.done, row.failed = progress.done, progress.failed
+            if note is not None:
+                row.note = note
             if status is not None:
                 row.status = status
                 row.finished_at = self.now()
@@ -248,3 +310,12 @@ class Runner:
             run.finished_at = self.now()
             session.add(run)
             session.commit()
+
+
+def _budget_left(llm: LLM) -> str | None:
+    """None if there is budget for another call, else the note for a skipped stage."""
+    try:
+        llm.check_budget()
+    except BudgetExceeded as exc:
+        return f"Skipped: {exc}"
+    return None

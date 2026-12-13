@@ -17,6 +17,7 @@ from sqlmodel import Session, col, select
 from radar.db import repo
 from radar.db.models import Run, RunStage, Source
 from radar.enums import RunStatus, RunTrigger, SourceLabel, SourceStatus
+from radar.llm.client import LLMFactory, default_llm
 from radar.pipeline import lock
 from radar.pipeline.registry import default_stages
 from radar.pipeline.runner import FetcherFactory, Runner, default_fetcher
@@ -50,6 +51,7 @@ def start_run(
     background: bool = True,
     stages: Sequence[Stage] | None = None,
     fetcher_factory: FetcherFactory = default_fetcher,
+    llm_factory: LLMFactory = default_llm,
 ) -> int | None:
     """Start a run. Returns its id, or None if another run holds the lock.
 
@@ -76,7 +78,13 @@ def start_run(
                 session.commit()
         return None
 
-    runner = Runner(engine, settings, stages or default_stages(), fetcher_factory=fetcher_factory)
+    runner = Runner(
+        engine,
+        settings,
+        stages or default_stages(),
+        fetcher_factory=fetcher_factory,
+        llm_factory=llm_factory,
+    )
     if background:
         thread = threading.Thread(
             target=lambda: asyncio.run(runner.execute(run_id)),

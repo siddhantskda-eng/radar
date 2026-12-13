@@ -38,6 +38,7 @@ FETCHABLE = (SourceStatus.APPROVED, SourceStatus.BROKEN)
 class FetchStage:
     name = "fetch"
     version = "1"
+    needs_llm = False
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
         params = ctx.params

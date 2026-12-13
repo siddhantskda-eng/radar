@@ -10,6 +10,7 @@ dependencies = [
     "dnspython>=2.6",
     "feedparser>=6.0.14",
     "httpx>=0.27",
+    "openai>=3.68.0",
     "pydantic>=2.7",
     "pydantic-settings[yaml]>=2.3",
     "pyyaml>=6.0",

@@ -85,7 +85,7 @@ def test_stage_command(tmp_path: Path) -> None:
     assert ok.exit_code == 0, ok.output
     assert "detect" in ok.output and "fetch" not in ok.output
     unknown = runner.invoke(app, ["stage", "nope"])
-    assert unknown.exit_code == 1 and "stages: fetch, detect" in unknown.output
+    assert unknown.exit_code == 1 and "stages: fetch, detect, classify" in unknown.output
 
 
 def test_packaged_profile_template_matches_example() -> None:

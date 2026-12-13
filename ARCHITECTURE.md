@@ -107,9 +107,10 @@ radar/
       diff.py               # block diff, size threshold, ignore patterns
       pricing.py            # PricingTable normalization (currency, amount, period) and comparison
     llm/
-      client.py             # OpenAI wrapper: parse(), agent(), embed(), cost meter
+      client.py             # OpenAI wrapper: parse(), agent(), embed(), cost meter, budget guard
+      evidence.py           # evidence check: is the quote in the fetched text?
       schemas.py            # Pydantic output models
-      prompts/              # versioned .md prompt files
+      prompts/              # versioned .md prompt files (classify.v1.md, ...); id = file stem
       discovery_agent.py    # source discovery: agent loop and tools over code-built candidates
     mail/
       render.py             # Jinja2 -> HTML (inlined) + text
@@ -231,7 +232,9 @@ All model calls go through `llm/client.py`. Nothing else imports `openai`.
 
 ```python
 class LLM:
-    def parse(self, *, tier: Tier, prompt: str, input: str, schema: type[T]) -> T: ...
+    async def parse(
+        self, *, tier: Tier, prompt: Prompt, input: str, schema: type[T], stage: str
+    ) -> T: ...
     def agent(
         self,
         *,
@@ -245,9 +248,11 @@ class LLM:
     def embed(self, texts: list[str]) -> np.ndarray: ...
 ```
 
-- `parse` calls `client.responses.parse(model=..., input=[system, user], text_format=schema)` and returns `response.output_parsed`. Refusal or incomplete output raises `LLMRefusal` / `LLMIncomplete`; the item is marked failed.
+- `parse` calls `client.responses.parse(model=..., instructions=prompt, input=..., text_format=schema, prompt_cache_key=prompt.id, store=False)` and returns `response.output_parsed` (strict structured outputs). A refusal (refusal item or content filter) raises `LLMRefusal`: the stage records it as final and does not retry. A cut-off or unparsed answer raises `LLMIncomplete`: the item fails and is retried on the next run. A Pydantic validation error is retried once with the error appended.
+- The OpenAI call sits behind a small `Backend` protocol (`OpenAIBackend` in production, a fake in tests); the runner gets the client from `default_llm`, which returns None when `OPENAI_API_KEY` or `models.small` is missing. Stages with `needs_llm = True` are then skipped with a note on their `run_stage` row (status `skipped`), and their items stay pending.
 - `tier` maps to `models.small` and `models.balanced`; `embed` uses `models.embedding`. Confirm current OpenAI model IDs and prices on the OpenAI models and pricing pages at build time and put them in `config.yaml`; don't hard-code them.
-- Every call writes an `llm_call` row with tokens and cost (price table in config), and is refused with `BudgetExceeded` once the run or month budget is spent.
+- Every call writes an `llm_call` row with tokens, cached tokens, cost and latency, and adds its cost and tokens to the `run` row. Cost = (uncached input × `input` + cached input × `cached_input` + output × `output`) / 1M, with `cached_input` defaulting to `input`; a model missing from the price table costs 0 and logs a warning (`radar doctor` already flags it).
+- Before each call the budget is checked: the run's `llm_call` cost against `limits.max_usd_per_run`, and the cost since the 1st of the month (UTC) against `limits.max_usd_per_month`; either raises `BudgetExceeded`. The runner then starts no further item of the stage, leaves unfinished items unrecorded (pending), skips later LLM stages with a note, runs the deterministic stages, and ends the run `stopped_budget`.
 - Retries: 3 attempts with jittered backoff on 429 and 5xx.
 - Prompt caching: system prompt and `profile.md` come first and stay byte-identical across calls.
 
@@ -277,7 +282,9 @@ class LLM:
 
 Guards after the loop: every proposed URL must have returned 200 during candidate building or the loop, sit on the competitor's domain, a subdomain, a known ATS host or Google News, and pass robots.txt. ATS sources come from step 1 only, never from the model. A Google News source is always added in code. If the agent fails or the budget is spent, the code candidates with a 200 status are proposed with a rule-based type and the reason "Found at <path>".
 
-**Evidence check.** After classify, `evidence_quote` must appear verbatim (after whitespace normalization) in the text named by `evidence_side`: the change's added text, its removed text (for removals), or the feed, news or jobs change text. Otherwise the candidate is dropped and logged.
+**Evidence check (`llm/evidence.py`).** After classify, `evidence_quote` must appear verbatim in the text named by `evidence_side`: the change's added text, its removed text (for removals), or the feed, news or jobs change text. Before comparing, both sides are normalized only for what models change without meaning to: Unicode NFKC, curly versus straight quotes, dash variants, ellipsis, non-breaking spaces, runs of whitespace and letter case. The quote must be at least 20 characters (or the whole text, when that is shorter). A quote found on the other side corrects `evidence_side`. Otherwise the change is dropped (`change.outcome = no_evidence`) and logged.
+
+**Classify outcomes.** Each change gets an `outcome`: `pending` until classified, then `event` (a `candidate_event` row exists), `noise` (the model's `noise` type), `no_evidence` or `refused`. Classify's pending items are the changes still `pending`, so a change is classified once, and changes left by a skipped or budget-stopped run are picked up by the next one. The Events page hides `noise` and `no_evidence` unless "Show dropped" is on.
 
 **Prompt-injection handling.** Fetched text is passed inside `<source url="...">` delimiters with an instruction that page content is data. Tools cannot write, send email or reach hosts outside the allowed set. Email content is built only from stored, validated fields.
 
@@ -369,7 +376,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `snapshot` | id, source_id, fetched_at, content_hash, text_path, pricing_json | index(source_id, fetched_at) | Text stored under `data/snapshots/`, purged after 90 days except the latest per source |
 | `feed_item` | id, source_id, guid, url, title, publisher, published_at, text_path, is_baseline, is_catch_up, first_seen_at | unique(source_id, guid) | Feed, news, imap items |
 | `job_role` | id, source_id, external_id, title, location, team, job_url, first_seen_at, closed_at, is_baseline | unique(source_id, external_id) | Shared shape with Scout |
-| `change` | id, source_id, before_snapshot_id, after_snapshot_id, feed_item_id, added_text, removed_text, size, catch_up, detected_at | index(source_id); index(detected_at) | |
+| `change` | id, source_id, before_snapshot_id, after_snapshot_id, feed_item_id, added_text, removed_text, size, catch_up, outcome (pending, event, noise, no_evidence, refused), detected_at | index(source_id); index(detected_at) | |
 | `candidate_event` | id, change_id, event_type, title, summary, entities_json, evidence_quote, evidence_side, effective_date, prompt_version | unique(change_id) | Dropped if evidence check fails |
 | `event` | id, competitor_id, event_type, title, summary, entities_json, embedding (blob), credibility, first_seen_at, updated_at, score, reason, score_parts_json, profile_version_id, email_summary_json, catch_up, noise_flag | index(competitor_id, first_seen_at); index(score) | The unit of notification |
 | `event_source` | id, event_id, change_id, url, source_kind, credibility, evidence_quote | unique(event_id, url) | All sources of a merged event |
@@ -379,7 +386,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `feedback` | id, recipient_id, event_id, value (+1, -1), via (email, ui), created_at | unique(recipient_id, event_id) | |
 | `email_send` | id, recipient_id, kind (instant, digest, confirm, test, system), subject, slot (e.g. `weekly:2026-12-14`), is_first_digest, provider_message_id, status, sent_at | index(recipient_id, sent_at); unique(recipient_id, slot) | The slot makes a scheduled digest at most once per recipient |
 | `email_event` | email_send_id, recipient_id, event_id, kind (instant, digest) | unique(email_send_id, event_id); index(recipient_id, event_id, kind) | Never-email-twice check, for instant and digest |
-| `run`, `run_stage`, `stage_item` | trigger, params, status, cost_usd, tokens, counts, errors | index(run_id, stage) | Progress, resume and cost |
+| `run`, `run_stage`, `stage_item` | trigger, params, status, cost_usd, tokens, counts, errors; `run_stage.note` explains a skipped or budget-stopped stage | index(run_id, stage) | Progress, resume and cost |
 | `run_lock` | id (always 1), run_id, holder (process id + host), heartbeat_at | primary key(id) | One run at a time across the scheduler and UI processes |
 | `llm_call` | id, run_id, stage, model, prompt_version, input_tokens, cached_input_tokens, output_tokens, cost_usd, latency_ms, created_at | index(run_id) | Feeds Runs page costs; cached tokens are billed at a lower rate |
 
@@ -414,7 +421,7 @@ baseline: {catch_up_days: 30}
 detect: {min_chars: 40, ignore_patterns: ['©\s*\d{4}', '\b\d{1,3}(,\d{3})+\s+(customers|users)\b']}
 cluster: {window_days: 14, similarity: 0.85, similarity_with_entity: 0.78, compatible_types: [feature, campaign, partnership]}
 models: {small: <openai-small-model-id>, balanced: <openai-balanced-model-id>, embedding: <openai-embedding-model-id>}
-prices_usd_per_1m_tokens: {}   # fill from OpenAI's pricing page
+prices_usd_per_1m_tokens: {}   # fill from OpenAI's pricing page: {<model-id>: {input, cached_input, output}}
 limits: {max_usd_per_run: 2, max_usd_per_month: 25, concurrency: 8, per_host_rps: 1, max_competitors: 10}
 fetch: {js_hosts: [], user_agent: "RadarBot/1.0 (+https://github.com/<you>/radar)"}
 retention: {snapshot_days: 90, event_days: 730}
