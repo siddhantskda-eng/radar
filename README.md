@@ -1,0 +1,34 @@
+# Radar
+
+Email alerts when your competitors ship something that matters: a new feature, a pricing
+change, a partnership, a campaign, a hiring push or a new market. Radar watches the public
+sources you approve, detects real changes, groups duplicates into one event, scores each
+event against your own product, and emails a short brief with the evidence.
+
+> Status: early development (build step 1 of 9: skeleton, settings, database, `radar doctor`).
+> See [PRD.md](PRD.md), [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Quick start
+
+```sh
+uv sync
+cp config.example.yaml config.yaml          # then edit email.from, sender, models
+cp .env.example .env                        # then fill OPENAI_API_KEY and LINK_SECRET
+echo "LINK_SECRET=$(openssl rand -hex 32)" >> .env
+uv run radar init                           # creates data/, the database and data/profile.md
+uv run radar doctor                         # checks your setup
+```
+
+## Development
+
+```sh
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+uv run mypy src
+# after changing src/radar/db/models.py:
+uv run alembic revision --autogenerate -m "describe the change"
+```
+
+## Licence
+
+MIT

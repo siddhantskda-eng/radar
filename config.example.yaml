@@ -1,0 +1,68 @@
+# Radar configuration. Copy to config.yaml and edit.
+# Any value can be overridden by an environment variable: RADAR_<SECTION>__<KEY>,
+# for example RADAR_ALERTS__DAILY_CAP=3. Secrets live in .env, never here.
+
+data_dir: data
+
+schedule:
+  tick_minutes: 5            # how often the scheduler looks for due sources and digests
+  high_priority_hours: 6     # fetch interval for high-priority competitors
+  default_hours: 24          # fetch interval for everyone else
+  timezone: UTC
+
+# Seeds the first profile version only; afterwards weights are edited on the Profile page.
+# 0 = ignore (stored, never emailed), 1 = low, 2 = medium, 3 = critical.
+weights: {feature: 3, partnership: 3, pricing: 3, campaign: 2, expansion: 2, funding: 1, hiring: 1, other: 0}
+
+scoring: {type: 0.35, overlap: 0.35, credibility: 0.10, priority: 0.10, novelty: 0.10, rescore_days: 30}
+
+# Seed values for new recipients; afterwards each recipient's settings are edited on the Alerts page.
+alerts: {instant_threshold: 70, digest_floor: 30, daily_cap: 5, instant_max_age_hours: 48}
+digest: {frequency: weekly, day: mon, time: "08:00", send_empty: false}
+
+baseline: {catch_up_days: 30}
+
+detect:
+  min_chars: 40
+  ignore_patterns:
+    - '©\s*\d{4}'
+    - '\b\d{1,3}(,\d{3})+\s+(customers|users)\b'
+
+cluster:
+  window_days: 14
+  similarity: 0.85
+  similarity_with_entity: 0.78
+  compatible_types: [feature, campaign, partnership]
+
+# Confirm current model IDs and prices on OpenAI's models and pricing pages, then fill these in.
+models:
+  small: null
+  balanced: null
+  embedding: null
+
+# USD per 1M tokens, keyed by model ID, for example:
+#   <model-id>: {input: 0.0, output: 0.0}
+prices_usd_per_1m_tokens: {}
+
+limits: {max_usd_per_run: 2, max_usd_per_month: 25, concurrency: 8, per_host_rps: 1, max_competitors: 10}
+
+fetch:
+  js_hosts: []
+  user_agent: "RadarBot/1.0 (+https://github.com/<you>/radar)"
+
+retention: {snapshot_days: 90, event_days: 730}
+
+email:
+  transport: smtp            # smtp | resend
+  from: "alerts@your-domain.com"
+  sender:
+    name: "Your Name"
+    contact: "you@your-domain.com"
+    postal_address: "Street, City, Country"
+  public_base_url: "http://localhost:8600"
+  dkim_selector: null        # e.g. "resend" or "google"; lets `radar doctor` check DKIM
+  smtp:
+    host: "smtp.your-provider.com"
+    port: 587
+    username: "alerts@your-domain.com"
+    starttls: true

@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from sqlalchemy import Engine
+
+from radar.db.session import make_engine, migrate
+
+SECRET_VARS = ("OPENAI_API_KEY", "LINK_SECRET", "SMTP_PASSWORD", "RESEND_API_KEY", "IMAP_PASSWORD")
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run every test in an empty folder with no Radar env vars or secrets from the host."""
+    for name in list(os.environ):
+        if name.startswith("RADAR_") or name in SECRET_VARS:
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RADAR_CONFIG", str(tmp_path / "config.yaml"))
+    return tmp_path
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Iterator[Engine]:
+    eng = make_engine(tmp_path / "data" / "radar.db")
+    migrate(eng)
+    yield eng
+    eng.dispose()
