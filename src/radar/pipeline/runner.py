@@ -63,7 +63,9 @@ class _Progress:
     total: int
     done: int = 0
     failed: int = 0
-    budget_note: str | None = None
+    budget_note: str | None = None  # the stage stopped starting items
+    deferred: int = 0  # items left pending because their LLM step had no budget
+    deferred_note: str | None = None
 
 
 class Runner:
@@ -107,7 +109,8 @@ class Runner:
     async def _execute_stages(self, run_id: int) -> RunStatus:
         any_failed = False
         budget_note: str | None = None
-        llm = self._make_llm(run_id) if any(s.needs_llm for s in self.stages) else None
+        wants_llm = any(s.needs_llm or getattr(s, "uses_llm", False) for s in self.stages)
+        llm = self._make_llm(run_id) if wants_llm else None
         mailer = (
             self.mailer_factory(self.settings) if any(s.needs_mailer for s in self.stages) else None
         )
@@ -196,6 +199,14 @@ class Runner:
                         "budget_reached", run_id=ctx.run_id, stage=stage.name, error=str(exc)
                     )
                     return
+                if result is not None and result.budget_deferred is not None:
+                    # Not recorded; the stage's other items go on.
+                    progress.deferred_note = progress.deferred_note or (
+                        f"Stopped: {result.budget_deferred}"
+                    )
+                    progress.deferred += 1
+                    self._update_stage_row(stage_row_id, progress)
+                    return
                 ok = result is not None and result.ok
                 self._record_item(ctx.run_id, stage, key, ok, attempts, error)
                 if ok:
@@ -220,6 +231,10 @@ class Runner:
 
             await asyncio.gather(*(chain(keys) for keys in chains.values()))
         cancelled = self._cancel_requested(ctx.run_id)
+        if progress.budget_note is None and progress.deferred_note is not None:
+            progress.budget_note = (
+                f"{progress.deferred_note} ({progress.deferred} items wait for budget)"
+            )
         if progress.budget_note is not None:
             final = RunStatus.STOPPED_BUDGET
         elif cancelled:

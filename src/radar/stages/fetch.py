@@ -3,7 +3,10 @@
 - Page and pricing sources: a text snapshot when the main text changed.
 - Feed and news sources: new items. On a source's first fetch (no `baseline_at`), items
   become the baseline: they never turn into events, except items published within
-  `baseline.catch_up_days`, which are marked catch-up (digest only).
+  `baseline.catch_up_days`, which are marked catch-up (digest only). News items are kept
+  only when they mention the competitor's name or domain.
+- Job boards: every open role. New roles are recorded (as the baseline on the first
+  fetch), roles no longer listed are closed, and a listed closed role reopens.
 - Health: success clears failures; 401/403/CAPTCHA/robots marks the source broken at once
   and retries it the next day; other failures mark it broken after 3 in a row.
 """
@@ -18,9 +21,10 @@ import structlog
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
-from radar.db.models import Competitor, FeedItem, Run, Snapshot, Source
+from radar.db.models import Competitor, FeedItem, JobRole, Run, Snapshot, Source
 from radar.enums import CompetitorStatus, Priority, SourceKind, SourceStatus
-from radar.sources.base import FeedEntry, FetchContext, FetchResult
+from radar.sources import news
+from radar.sources.base import FeedEntry, FetchContext, FetchResult, JobPosting
 from radar.sources.registry import adapter_for
 from radar.sources.text import content_hash, extract_main_text
 from radar.sources.web.fetcher import FetchError, FetchErrorKind
@@ -74,6 +78,7 @@ class FetchStage:
             assert competitor is not None
             session.expunge(source)
             priority = competitor.priority
+            name, domain = competitor.name, competitor.domain
 
         adapter = adapter_for(source.kind)
         if adapter is None:
@@ -85,6 +90,8 @@ class FetchStage:
         except FetchError as exc:
             return self._failed(ctx, source_id, priority, exc)
 
+        if source.kind is SourceKind.NEWS:
+            result.entries = [e for e in result.entries if news.mentions(e, name, domain)]
         if result.entries and source.kind in (SourceKind.FEED, SourceKind.NEWS):
             entries = await self._new_entries_with_text(ctx, source, result.entries)
         else:
@@ -156,6 +163,8 @@ class FetchStage:
             elif result.text is not None:
                 stored = self._store_snapshot(ctx, session, source, result.text, now)
                 counts["snapshots"] = int(stored)
+            elif result.roles is not None:
+                counts.update(self._store_roles(session, source, result.roles, now, first_fetch))
             else:
                 for entry, text, is_baseline, is_catch_up in entries:
                     session.add(
@@ -212,6 +221,51 @@ class FetchStage:
             )
         )
         return True
+
+    def _store_roles(
+        self,
+        session: Session,
+        source: Source,
+        roles: list[JobPosting],
+        now: datetime,
+        first_fetch: bool,
+    ) -> dict[str, int]:
+        assert source.id is not None
+        known = {
+            r.external_id: r
+            for r in session.exec(select(JobRole).where(JobRole.source_id == source.id)).all()
+        }
+        listed = {r.external_id for r in roles}
+        new = closed = reopened = 0
+        for posting in roles:
+            row = known.get(posting.external_id)
+            if row is None:
+                session.add(
+                    JobRole(
+                        source_id=source.id,
+                        external_id=posting.external_id,
+                        title=posting.title,
+                        location=posting.location,
+                        team=posting.team,
+                        job_url=posting.url,
+                        first_seen_at=now,
+                        is_baseline=first_fetch,
+                    )
+                )
+                new += 1
+            elif row.closed_at is not None:
+                # Listed again: open, and its closure no longer pending a report.
+                row.closed_at = None
+                row.closed_change_id = None
+                session.add(row)
+                reopened += 1
+        for external_id, row in known.items():
+            if external_id not in listed and row.closed_at is None:
+                row.closed_at = now
+                session.add(row)
+                closed += 1
+        key = "roles_baseline" if first_fetch else "roles_new"
+        return {key: new, "roles_closed": closed, "roles_reopened": reopened}
 
     def _write_item_text(
         self, ctx: StageContext, source_id: int, guid: str, text: str

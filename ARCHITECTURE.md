@@ -94,14 +94,15 @@ radar/
     sources/
       base.py               # SourceAdapter protocol, FetchResult, rate limiter
       candidates.py         # code-side discovery: links, sitemap, feeds, path probes, ATS detection
-      inspect.py            # manual add: feed or page, the page's own section feed, robots, readable text
+      inspect.py            # manual add: feed, page or job board, the page's own section feed, robots, readable text
       registry.py           # SourceKind -> adapter
       text.py               # HTML -> main text (trafilatura), feed HTML -> text, hashing
       feed.py               # RSS / Atom
-      page.py               # HTML snapshot + main-text extraction
-      pricing.py            # pricing page fetch; PricingTable extraction is called from detect
-      jobs/greenhouse.py  lever.py              # copied from Scout; ashby.py, workable.py P1
-      news.py               # Google News RSS per competitor
+      page.py               # HTML snapshot + main-text extraction (also pricing pages;
+                            #   PricingTable extraction runs in detect)
+      ats.py                # Greenhouse and Lever boards: URL parsing, board and API URLs
+      jobs.py               # jobs adapter over the ATS APIs (Ashby, Workable P1)
+      news.py               # Google News RSS search URL and the mention filter
       imap.py               # newsletter mailbox (P1)
       web/fetcher.py  robots.py
     detect/
@@ -163,7 +164,8 @@ class Stage(Protocol):
 4. Progress goes to `run_stage` every second; the UI polls it.
 5. Failed items are retried twice with backoff, then marked `failed`; the run continues.
 6. Cancel sets `run.cancel_requested`; stages check it between items.
-7. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, cluster embeddings, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and the owner gets one warning email per month. Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available.
+7. Stages that need a model declare `needs_llm` (skipped without one); stages that only use one when there is one (discover, detect) declare `uses_llm`. The runner builds the LLM client if any stage declares either.
+8. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, cluster embeddings, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and the owner gets one warning email per month. Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available. A stage that mixes both kinds of work (detect) returns `budget_deferred` for an item that needed the model: the item is not recorded, the stage's other items carry on, and the stage ends `stopped_budget` with the note "… (N items wait for budget)".
 
 **Schedules (`scheduler.py`)**
 
@@ -177,7 +179,7 @@ class Stage(Protocol):
 
 | Stage | Reads | Writes | Item key | LLM |
 | --- | --- | --- | --- | --- |
-| discover | `competitor` | `source` (status `proposed`, reason) | competitor id | Code candidates, then balanced model agent |
+| discover | competitors named in the run's `discover_ids` (never scheduled in v1) | `source` (status `proposed`, reason); URLs the competitor already has in any status are skipped, so rejected sources are not proposed again | competitor id + run id | Code candidates, then the balanced model agent (small when balanced is not set); rule-based fallback without a model |
 | fetch | approved, due `source` | `snapshot` (or `feed_item`, `job_role`), `source` health, `next_fetch_at`, `baseline_at` on first fetch | source id | None |
 | detect | latest two snapshots per source, new feed items, job roles | `change` (or nothing if cosmetic or baseline); for pricing sources whose text hash changed, `snapshot.pricing_json` | snapshot id / feed item id | Small model, pricing sources only |
 | classify | `change` | `candidate_event` with type, entities, evidence, evidence side | change id | Small model |
@@ -201,7 +203,7 @@ class SourceAdapter(Protocol):
 | `feed` | feedparser over RSS / Atom; conditional GET | New GUID or URL; the item's text is fetched with trafilatura if the summary is short |
 | `page` | fetcher + trafilatura main text; `config.fetch.js_hosts` use Playwright | Normalized text hash differs and the diff passes the cosmetic filter |
 | `pricing` | page fetch only (no LLM in fetch). In detect, only when the normalized text hash changed: small-model `PricingTable` extraction, then `detect/pricing.py` normalizes currency codes, amounts (to minor units), billing periods (month, year) and plan names (casefolded) before comparing with the previous table | Any plan added or removed, or a price, currency, billing period or key limit changed (compared in code on normalized tables). The first extraction is the baseline |
-| `jobs` | Greenhouse and Lever public APIs (copied from Scout); Ashby and Workable P1 | New roles and closed roles; summarized into one change per competitor per run. The change text is a generated list of the roles ("Added: Senior Engineer, Payments (Berlin) …"), which the evidence quote is checked against |
+| `jobs` | Greenhouse (departments API) and Lever (postings API, EU hosts too); Ashby and Workable P1 | New roles and closed roles; summarized into one change per competitor per run. The change text is a generated list of the roles ("Added: Senior Engineer, Payments (Berlin) …"), up to 40 listed, with notes on a hiring spike (3 or more new roles) or a first role in a new country; the evidence quote is checked against it. `job_role.change_id` and `closed_change_id` record which change reported a role, so each role is reported once, and a role opened and closed between two reports is never mentioned. A closed role listed again is reopened |
 | `news` | Google News RSS: `"<competitor name>" when:7d`, filtered to items mentioning the name or domain | New item GUID. Item links are Google News redirect URLs: store the link as the source URL and the publisher from the item's `<source>` element; the change text is the title plus the description snippet; the article itself is not fetched |
 
 **Baseline on first fetch.** When a source has no `baseline_at`, the fetch stores what it finds and sets `baseline_at`, and detect creates no changes from it: feed and news items are stored with `is_baseline = true`, job roles are recorded as the starting set, the first page snapshot and the first pricing table have nothing to compare against. The one exception is feed items (not news or jobs) published within `baseline.catch_up_days` (default 30): they become changes with `catch_up = true`. Their events are digest-only (never instant) and feed the recipient's first digest.
@@ -228,7 +230,7 @@ class SourceAdapter(Protocol):
 
 Feed, news, jobs and imap changes skip steps 1 to 4: each new item that is not baseline is a change whose text is the title plus the item's text; catch-up items become catch-up changes and do not move `last_change_at`. Until build step 4 adds `PricingTable` extraction, pricing pages use the text diff above (with counters kept).
 
-**Manual sources.** When the user adds a URL, `sources/inspect.py` fetches it: a feed is stored as a feed; for a blog, changelog or newsroom page, a feed for that page's own section (advertised under its path, or at `<page>/feed/`) is used instead of the page. A site-wide feed is used only for a blog page or the site root, because a changelog page often advertises the site's blog feed. Pages with no readable text (JavaScript-only) and pages robots.txt disallows are refused with a message.
+**Manual sources.** When the user adds a URL, `sources/inspect.py` fetches it: a feed is stored as a feed; for a blog, changelog or newsroom page, a feed for that page's own section (advertised under its path, or at `<page>/feed/`) is used instead of the page. A site-wide feed is used only for a blog page or the site root, because a changelog page often advertises the site's blog feed. Pages with no readable text (JavaScript-only) and pages robots.txt disallows are refused with a message. A job board is accepted as a Greenhouse or Lever board URL, or as a careers page that links to one; the board is checked against its API before it is saved.
 
 ## LLM layer
 
@@ -284,7 +286,7 @@ class LLM:
 | `probe(paths)` | HEAD requests for extra paths, with the same GET fallback; returns status codes |
 | `submit_sources(SourceProposal)` | Ends the loop |
 
-Guards after the loop: every proposed URL must have returned 200 during candidate building or the loop, sit on the competitor's domain, a subdomain, a known ATS host or Google News, and pass robots.txt. ATS sources come from step 1 only, never from the model. A Google News source is always added in code. If the agent fails or the budget is spent, the code candidates with a 200 status are proposed with a rule-based type and the reason "Found at <path>".
+The tool cap is `discovery.max_tool_calls`; after it, only `submit_sources` is offered. Guards after the loop: every proposed URL must have returned 200 during candidate building or the loop, sit on the competitor's domain or a subdomain, pass robots.txt, parse when proposed as a feed, and have a confidence of at least 0.3; at most `discovery.max_proposals` are kept, highest confidence first. ATS sources come from step 1 only, never from the model. A Google News source is always added in code. If the agent fails or the budget is spent, the code candidates with a 200 status are proposed with a rule-based type and the reason "Found at <path>".
 
 **Evidence check (`llm/evidence.py`).** After classify, `evidence_quote` must appear verbatim in the text named by `evidence_side`: the change's added text, its removed text (for removals), or the feed, news or jobs change text. Before comparing, both sides are normalized only for what models change without meaning to: Unicode NFKC, curly versus straight quotes, dash variants, ellipsis, non-breaking spaces, runs of whitespace and letter case. The quote must be at least 20 characters (or the whole text, when that is shorter). A quote found on the other side corrects `evidence_side`. Otherwise the change is dropped (`change.outcome = no_evidence`) and logged.
 
@@ -382,7 +384,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `source` | id, competitor_id, kind, label (changelog, blog, pricing, homepage, newsroom, partners, integrations, docs, job board, news search, newsletter, other: the UI's Type column), url, method, status (proposed, approved, rejected, broken), reason, etag, last_modified, last_fetched_at, next_fetch_at, baseline_at, last_change_at, fail_count, last_error | unique(competitor_id, url); index(status, next_fetch_at) | Only `approved` is fetched |
 | `snapshot` | id, source_id, fetched_at, content_hash, text_path, pricing_json | index(source_id, fetched_at) | Text stored under `data/snapshots/`, purged after 90 days except the latest per source |
 | `feed_item` | id, source_id, guid, url, title, publisher, published_at, text_path, is_baseline, is_catch_up, first_seen_at | unique(source_id, guid) | Feed, news, imap items |
-| `job_role` | id, source_id, external_id, title, location, team, job_url, first_seen_at, closed_at, is_baseline | unique(source_id, external_id) | Shared shape with Scout |
+| `job_role` | id, source_id, external_id, title, location, team, job_url, first_seen_at, closed_at, is_baseline, change_id, closed_change_id | unique(source_id, external_id) | Shared shape with Scout |
 | `change` | id, source_id, before_snapshot_id, after_snapshot_id, feed_item_id, added_text, removed_text, size, catch_up, outcome (pending, event, noise, no_evidence, refused), detected_at | index(source_id); index(detected_at) | |
 | `candidate_event` | id, change_id, event_type, title, summary, entities_json, evidence_quote, evidence_side, effective_date, prompt_version | unique(change_id) | Dropped if evidence check fails |
 | `event` | id, competitor_id, event_type, title, summary, entities_json, embedding (blob), credibility, first_seen_at, updated_at, score, reason, score_parts_json, profile_version_id, email_summary_json, catch_up, noise_flag | index(competitor_id, first_seen_at); index(score) | The unit of notification |

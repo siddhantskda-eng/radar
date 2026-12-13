@@ -26,7 +26,7 @@ from radar.mail.mailer import MailerFactory, MailerNotConfigured, default_mailer
 from radar.mail.render import render_digest, render_instant
 from radar.mail.transport import TransportError
 from radar.pipeline import lock
-from radar.pipeline.registry import default_stages
+from radar.pipeline.registry import default_stages, stage_named
 from radar.pipeline.runner import FetcherFactory, Runner, default_fetcher
 from radar.profile import store as profile_store
 from radar.settings import Settings
@@ -44,6 +44,8 @@ __all__ = [
     "add_source",
     "approve_sources",
     "cancel",
+    "discover",
+    "discovering",
     "latest_run",
     "resend_confirmation",
     "run_progress",
@@ -63,6 +65,7 @@ def start_run(
     trigger: RunTrigger,
     competitor_ids: Sequence[int] | None = None,
     source_ids: Sequence[int] | None = None,
+    discover_ids: Sequence[int] | None = None,
     force: bool = False,
     background: bool = True,
     stages: Sequence[Stage] | None = None,
@@ -79,6 +82,7 @@ def start_run(
     params = {
         "competitor_ids": list(competitor_ids or []),
         "source_ids": list(source_ids or []),
+        "discover_ids": list(discover_ids or []),
         "force": force,
     }
     with Session(engine) as session:
@@ -115,6 +119,43 @@ def start_run(
     else:
         asyncio.run(runner.execute(run_id))
     return run_id
+
+
+def discover(
+    engine: Engine,
+    settings: Settings,
+    competitor_ids: Sequence[int],
+    *,
+    background: bool = True,
+    fetcher_factory: FetcherFactory = default_fetcher,
+    llm_factory: LLMFactory = default_llm,
+    now: Callable[[], datetime] = utcnow,
+) -> int | None:
+    """Find sources for these competitors; they arrive as `proposed` for the user to
+    approve. Returns the run id, or None if another run holds the lock."""
+    with Session(engine) as session:
+        for competitor_id in competitor_ids:
+            repo.get_competitor(session, competitor_id)  # raises RepoError if unknown
+    return start_run(
+        engine,
+        settings,
+        trigger=RunTrigger.MANUAL,
+        discover_ids=competitor_ids,
+        background=background,
+        stages=[stage_named("discover")],
+        fetcher_factory=fetcher_factory,
+        llm_factory=llm_factory,
+        now=now,
+    )
+
+
+def discovering(engine: Engine) -> list[int]:
+    """Competitor ids a running discovery is working on."""
+    progress = latest_run(engine)
+    if progress is None or not progress.running:
+        return []
+    params = json.loads(progress.run.params_json or "{}")
+    return [int(i) for i in params.get("discover_ids") or []]
 
 
 def cancel(engine: Engine, run_id: int) -> None:

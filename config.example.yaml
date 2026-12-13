@@ -50,6 +50,11 @@ fetch:
   js_hosts: []
   user_agent: "RadarBot/1.0 (+https://github.com/<you>/radar)"
 
+# Source discovery: the agent's tool-call cap per competitor and how many sources it may
+# propose. A Google News search is always added; set its language, country and window.
+discovery: {max_tool_calls: 10, max_proposals: 15, sitemap_urls: 500}
+news: {language: en-US, country: US, days: 7}
+
 retention: {snapshot_days: 90, event_days: 730}
 
 email:

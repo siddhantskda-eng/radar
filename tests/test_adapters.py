@@ -126,7 +126,8 @@ def test_inspect_pricing_page() -> None:
         ("js", SourceLabel.HOMEPAGE, "JavaScript"),
         ("robots", SourceLabel.HOMEPAGE, "robots.txt"),
         ("missing", SourceLabel.HOMEPAGE, "not found"),
-        ("ok", SourceLabel.JOB_BOARD, "later version"),
+        ("ok", SourceLabel.JOB_BOARD, "Greenhouse and Lever"),
+        ("ok", SourceLabel.NEWSLETTER, "later version"),
         ("ok", SourceLabel.NEWS_SEARCH, "RSS feed"),
     ],
 )

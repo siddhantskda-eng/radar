@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 from sqlalchemy import Engine
 
-from radar.llm.client import LLM, Usage
+from radar.llm.client import LLM, Turn, Usage
 from radar.llm.schemas import ChangeClassification, EmailSummary, Entities, Relevance
 from radar.settings import Settings
 
@@ -65,6 +65,12 @@ class FakeBackend:
     answers: dict[type[BaseModel], Responder] = field(default_factory=dict)
     embed_calls: list[list[str]] = field(default_factory=list)
     other_calls: list[dict[str, str]] = field(default_factory=list)  # relevance, summaries
+    # Agent turns, served in order: a Turn, an exception to raise, or a function of the
+    # conversation so far. `agent_calls` records what each turn was sent.
+    turns: list[Turn | Exception | Callable[[list[dict[str, Any]]], Turn]] = field(
+        default_factory=list
+    )
+    agent_calls: list[dict[str, Any]] = field(default_factory=list)
 
     async def parse(
         self, *, model: str, instructions: str, input: str, schema: type[T], cache_key: str
@@ -90,6 +96,29 @@ class FakeBackend:
             # Validated like the SDK does, so a bad dict raises pydantic's ValidationError.
             return schema.model_validate(answer), self.usage
         return schema.model_validate(answer.model_dump()), self.usage
+
+    async def respond(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        items: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str | None,
+        cache_key: str,
+    ) -> tuple[Turn, Usage]:
+        self.agent_calls.append(
+            {"model": model, "items": [dict(i) for i in items],
+             "tools": [t["name"] for t in tools], "tool_choice": tool_choice}
+        )  # fmt: skip
+        if not self.turns:
+            raise AssertionError("FakeBackend has no agent turn left")
+        turn = self.turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        if callable(turn):
+            turn = turn(items)
+        return turn, Usage(500, 0, 50)
 
     async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]:
         self.embed_calls.append(list(texts))

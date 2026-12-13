@@ -1,8 +1,8 @@
 """Command line: `radar <command>`.
 
-Available: init, doctor, run, stage, ui, competitor, source, version. The other commands in
-ARCHITECTURE.md (serve, discover, eval, demo, purge) arrive with the steps that
-build them.
+Available: init, doctor, run, stage, discover, ui, links, competitor, source, recipient,
+version. The other commands in ARCHITECTURE.md (serve, eval, demo, purge) arrive with the
+steps that build them.
 """
 
 from __future__ import annotations
@@ -215,6 +215,34 @@ def stage(
     _report_run(engine, run_id)
 
 
+@app.command()
+def discover(
+    competitor_ids: Annotated[list[int], typer.Argument(help="Competitor ids.")],
+) -> None:
+    """Find sources for competitors. They are proposed; approve them with `radar source
+    approve` or on the Competitors page."""
+    settings = _load_settings()
+    engine = _open(settings)
+    try:
+        run_id = pipeline.discover(engine, settings, competitor_ids, background=False)
+    except repo.RepoError as exc:
+        raise _fail(str(exc)) from exc
+    if run_id is None:
+        raise _fail("Another run is in progress; try again when it finishes.")
+    _report_run(engine, run_id)
+    with Session(engine) as session:
+        for competitor_id in competitor_ids:
+            proposed = [
+                s for s in repo.sources_for(session, competitor_id)
+                if s.status is SourceStatus.PROPOSED
+            ]  # fmt: skip
+            typer.echo(f"\nCompetitor {competitor_id}: {len(proposed)} proposed")
+            for s in proposed:
+                typer.echo(f"{s.id:>4}  {s.label.value:<12} {s.kind.value:<8} {s.url}")
+                typer.echo(f"      {s.reason}")
+    typer.echo("\nApprove with: radar source approve <ids>")
+
+
 def _report_run(engine: Engine, run_id: int) -> None:
     progress = pipeline.run_progress(engine, run_id)
     assert progress is not None
@@ -393,6 +421,7 @@ def competitor_add(
         except repo.RepoError as exc:
             raise _fail(str(exc)) from exc
     typer.echo(f"Added competitor {c.id}: {c.name} ({c.domain}, {c.priority.value})")
+    typer.echo(f"Find its sources with: radar discover {c.id}")
 
 
 @competitor_app.command("list")

@@ -101,7 +101,7 @@ def test_page_change_detected_after_baseline(engine: Engine, settings: Settings)
         stages = s.exec(
             select(RunStage).where(RunStage.run_id == r.id).order_by(RunStage.id)  # type: ignore[arg-type]
         ).all()
-    expected = ["fetch", "detect", "classify", "cluster", "score", "notify"]
+    expected = ["discover", "fetch", "detect", "classify", "cluster", "score", "notify"]
     assert [st.stage for st in stages] == expected
 
 

@@ -1,4 +1,6 @@
-"""Working out how to watch a URL the user adds by hand: feed or page, allowed or not."""
+"""Working out how to watch a URL the user adds by hand: feed, page or job board, allowed
+or not. A job board is a Greenhouse or Lever board URL, or a careers page that links to
+one."""
 
 from __future__ import annotations
 
@@ -7,6 +9,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from radar.enums import FetchMethod, SourceKind, SourceLabel
+from radar.sources.ats import board_from_url
 from radar.sources.feed import FEED_ACCEPT, parse_feed
 from radar.sources.page import NEEDS_JS, PAGE_ACCEPT
 from radar.sources.text import extract_main_text
@@ -15,9 +18,13 @@ from radar.sources.web.fetcher import Fetcher, FetchError, FetchErrorKind
 FEED_TYPES = {"application/rss+xml", "application/atom+xml"}
 PREFER_FEED_LABELS = {SourceLabel.BLOG, SourceLabel.CHANGELOG, SourceLabel.NEWSROOM}
 NOT_YET_LABELS = {
-    SourceLabel.JOB_BOARD: "Job boards arrive in a later version",
     SourceLabel.NEWSLETTER: "Newsletter inboxes arrive in a later version",
 }
+NO_BOARD = (
+    "Radar reads Greenhouse and Lever job boards. Give the board's URL (for example "
+    "https://job-boards.greenhouse.io/acme or https://jobs.lever.co/acme), or a careers page "
+    "that links to it"
+)
 
 
 class SourceRejected(ValueError):
@@ -78,6 +85,8 @@ def section_feed_candidates(html: str, page_url: str, label: SourceLabel) -> lis
 async def inspect_url(fetcher: Fetcher, url: str, label: SourceLabel) -> Inspection:
     if label in NOT_YET_LABELS:
         raise SourceRejected(NOT_YET_LABELS[label])
+    if label is SourceLabel.JOB_BOARD or board_from_url(url) is not None:
+        return await _job_board(fetcher, url)
     try:
         response = await fetcher.get(url, accept=f"{PAGE_ACCEPT}, {FEED_ACCEPT}")
     except FetchError as exc:
@@ -114,6 +123,28 @@ async def inspect_url(fetcher: Fetcher, url: str, label: SourceLabel) -> Inspect
         raise SourceRejected(NEEDS_JS[0].upper() + NEEDS_JS[1:])
     kind = SourceKind.PRICING if label is SourceLabel.PRICING else SourceKind.PAGE
     return Inspection(url=response.url, kind=kind, method=FetchMethod.PAGE)
+
+
+async def _job_board(fetcher: Fetcher, url: str) -> Inspection:
+    from radar.sources.candidates import parse_page, verify_board
+
+    board = board_from_url(url)
+    note = ""
+    if board is None:
+        try:
+            response = await fetcher.get(url, accept=PAGE_ACCEPT)
+        except FetchError as exc:
+            raise SourceRejected(_explain(exc)) from exc
+        links = parse_page(response.text(), response.url).links
+        boards = [b for b in (board_from_url(u) for u, _ in links) if b is not None]
+        if not boards:
+            raise SourceRejected(NO_BOARD)
+        board = boards[0]
+        note = f"Found the {board.label} on this page and used it: {board.url}"
+    count = await verify_board(fetcher, board)
+    if count is None:
+        raise SourceRejected(f"The {board.label} at {board.url} did not answer; check the URL")
+    return Inspection(url=board.url, kind=SourceKind.JOBS, method=FetchMethod.API, note=note)
 
 
 def _explain(exc: FetchError) -> str:

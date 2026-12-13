@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from radar.db.models import CandidateEvent, Change, Competitor, FeedItem, Run, Source
-from radar.enums import ChangeOutcome, EventType, EvidenceSide
+from radar.enums import ChangeOutcome, EventType, EvidenceSide, SourceKind
 from radar.llm.client import LLMRefusal, Tier
 from radar.llm.evidence import quote_found
 from radar.llm.prompts import load_prompt
@@ -135,6 +135,18 @@ def build_input(loaded: _Loaded) -> str:
         if item.publisher:
             lines.append(f"Publisher: {item.publisher}")
         url = item.url or source.url
+    elif source.kind is SourceKind.JOBS:
+        lines.append(
+            "Change: roles opened (ADDED) or closed (REMOVED) on the competitor's job board "
+            "since the last check"
+        )
+        url = source.url
+    elif source.kind is SourceKind.PRICING:
+        lines.append(
+            "Change: the pricing page changed since the last check; plans and prices now "
+            "(ADDED) and before (REMOVED)"
+        )
+        url = source.url
     else:
         lines.append("Change: the page's text changed since the last check")
         url = source.url

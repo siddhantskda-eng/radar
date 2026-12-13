@@ -87,7 +87,7 @@ def test_stage_command(tmp_path: Path) -> None:
     unknown = runner.invoke(app, ["stage", "nope"])
     assert (
         unknown.exit_code == 1
-        and "stages: fetch, detect, classify, cluster, score, notify" in unknown.output
+        and "stages: discover, fetch, detect, classify, cluster, score, notify" in unknown.output
     )
 
 

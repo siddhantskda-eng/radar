@@ -186,6 +186,9 @@ class JobRole(SQLModel, table=True):
     first_seen_at: datetime = _ts()
     closed_at: datetime | None = _ts_opt()
     is_baseline: bool = False
+    # Set by detect: the change that reported this role as new, and as closed.
+    change_id: int | None = _fk_opt("change.id")
+    closed_change_id: int | None = _fk_opt("change.id")
 
 
 class Change(SQLModel, table=True):

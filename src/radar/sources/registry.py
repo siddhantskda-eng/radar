@@ -5,11 +5,12 @@ from __future__ import annotations
 from radar.enums import SourceKind
 from radar.sources.base import SourceAdapter
 from radar.sources.feed import FeedAdapter
+from radar.sources.jobs import JobsAdapter
 from radar.sources.page import PageAdapter
 
-_ADAPTERS: list[SourceAdapter] = [FeedAdapter(), PageAdapter()]
+_ADAPTERS: list[SourceAdapter] = [FeedAdapter(), PageAdapter(), JobsAdapter()]
 
-# Kinds that have no adapter yet (jobs: build step 7; imap: P1).
+# Kinds that have no adapter yet (imap: P1).
 UNSUPPORTED_KINDS = frozenset(set(SourceKind) - {k for a in _ADAPTERS for k in a.kinds})
 
 

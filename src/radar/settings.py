@@ -168,6 +168,34 @@ class FetchConfig(_Section):
     user_agent: str = "RadarBot/1.0 (+https://github.com/<you>/radar)"
 
 
+class DiscoveryConfig(_Section):
+    max_tool_calls: int = Field(10, ge=0, le=30)  # per competitor, for the agent
+    max_proposals: int = Field(15, ge=1, le=50)
+    sitemap_urls: int = Field(500, ge=0)
+
+
+class NewsConfig(_Section):
+    """Google News RSS search settings for the news source discovery adds."""
+
+    language: str = "en-US"
+    country: str = "US"
+    days: int = Field(7, ge=1, le=30)
+
+    @field_validator("language")
+    @classmethod
+    def _language(cls, v: str) -> str:
+        if not re.fullmatch(r"[a-z]{2}(-[A-Z]{2})?", v):
+            raise ValueError("news.language must look like en-US or en")
+        return v
+
+    @field_validator("country")
+    @classmethod
+    def _country(cls, v: str) -> str:
+        if not re.fullmatch(r"[A-Z]{2}", v):
+            raise ValueError("news.country must be a two-letter code such as US")
+        return v
+
+
 class RetentionConfig(_Section):
     snapshot_days: int = Field(90, ge=1)
     event_days: int = Field(730, ge=1)
@@ -235,6 +263,8 @@ class Settings(BaseSettings):
     prices_usd_per_1m_tokens: dict[str, TokenPrice] = Field(default_factory=dict)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     fetch: FetchConfig = Field(default_factory=FetchConfig)
+    discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
+    news: NewsConfig = Field(default_factory=NewsConfig)
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     email: EmailConfig = Field(default_factory=lambda: EmailConfig.model_validate({}))
 

@@ -51,3 +51,34 @@ class EmailSummary(_Strict):
     headline: str
     summary: str  # at most 60 words
     why_it_matters: str  # at most 25 words
+
+
+class PricePlan(_Strict):
+    name: str  # as written on the page
+    price: str | None  # as written, e.g. "$39", "39 EUR", "Free", "Contact sales"; None if absent
+    currency: str | None  # ISO code or symbol when stated
+    period: str | None  # as written, e.g. "per month", "/yr", "billed annually"; None if absent
+    key_limits: list[str]  # limits as written, e.g. "Up to 10 users", "5,000 API calls/month"
+
+
+class PricingTable(_Strict):
+    plans: list[PricePlan]
+
+
+SourceProposalKind = Literal["feed", "page", "pricing"]
+SourceProposalLabel = Literal[
+    "changelog", "blog", "pricing", "homepage", "newsroom", "partners", "integrations", "docs",
+    "other",
+]  # fmt: skip
+
+
+class ProposedSource(_Strict):
+    url: str
+    kind: SourceProposalKind  # feed (RSS/Atom URL), page, or pricing page
+    label: SourceProposalLabel
+    reason: str  # one line for the user: where it was found and why it is worth watching
+    confidence: float  # 0 to 1
+
+
+class SourceProposal(_Strict):
+    sources: list[ProposedSource]

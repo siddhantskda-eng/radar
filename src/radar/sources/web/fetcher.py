@@ -7,7 +7,9 @@ Rules from ARCHITECTURE.md, "Shared fetcher":
 - identified user agent; never sends cookies or credentials;
 - ETag / Last-Modified honoured (304 = not modified);
 - 401, 403 and CAPTCHA / bot-challenge pages are reported as BLOCKED, never evaded;
-- 429, 5xx and timeouts are retried 3 times with jittered backoff.
+- 429, 5xx and timeouts are retried 3 times with jittered backoff;
+- `probe` checks a URL with HEAD (GET when the server answers 403, 405 or 501), for source
+  discovery; it reports a status instead of raising.
 """
 
 from __future__ import annotations
@@ -90,6 +92,21 @@ class FetchResponse:
             return self.body.decode("utf-8", errors="replace")
 
 
+@dataclass(frozen=True)
+class ProbeResult:
+    url: str  # final URL after redirects
+    status: int | None  # None: not fetched (robots.txt, network error, bad URL)
+    content_type: str = ""
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status is not None and 200 <= self.status < 300
+
+
+HEAD_REJECTED = (403, 405, 501)
+
+
 class _NoCookies(DefaultCookiePolicy):
     """Refuses to store or send any cookie."""
 
@@ -135,6 +152,11 @@ def looks_like_challenge(status: int, body: bytes) -> bool:
     return any(marker in sample for marker in CHALLENGE_MARKERS)
 
 
+def default_transport() -> httpx.AsyncBaseTransport | None:
+    """None: httpx's own network transport. Tests replace this to block the network."""
+    return None
+
+
 class Fetcher:
     def __init__(
         self,
@@ -160,7 +182,7 @@ class Fetcher:
         self._limiter = HostRateLimiter(per_host_rps, sleep=sleep)
         self._slots = asyncio.Semaphore(concurrency)
         self._client = httpx.AsyncClient(
-            transport=transport,
+            transport=transport or default_transport(),
             timeout=timeout,
             follow_redirects=False,  # redirects are followed by hand to check robots per hop
             headers={"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate"},
@@ -213,6 +235,43 @@ class Fetcher:
             return self._classify(response)
         raise FetchError(FetchErrorKind.INVALID, f"more than {MAX_REDIRECTS} redirects from {url}")
 
+    async def probe(self, url: str) -> ProbeResult:
+        """Status of a URL by HEAD, retried as GET when the server rejects HEAD. Redirects
+        are followed with robots.txt checked on every hop. Never raises."""
+        try:
+            return await self._probe(url)
+        except FetchError as exc:
+            return ProbeResult(url=url, status=exc.status, error=str(exc))
+
+    async def _probe(self, url: str) -> ProbeResult:
+        current = url
+        for method in ("HEAD", "GET"):
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                _check_url(current)
+                if not await self._robots.allowed(current, self._agent, self._fetch_robots):
+                    return ProbeResult(url=current, status=None, error="robots.txt disallows it")
+                try:
+                    response = await self._request(current, {}, method=method)
+                except httpx.HTTPError as exc:
+                    return ProbeResult(url=current, status=None, error=exc.__class__.__name__)
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    current = urljoin(current, location)
+                    continue
+                if method == "HEAD" and response.status in HEAD_REJECTED:
+                    break  # try again with GET
+                if looks_like_challenge(response.status, response.body):
+                    return ProbeResult(url=current, status=response.status, error="bot check")
+                return ProbeResult(
+                    url=current, status=response.status, content_type=response.content_type
+                )
+            else:
+                return ProbeResult(url=current, status=None, error="too many redirects")
+        return ProbeResult(url=current, status=None, error="HEAD and GET both refused")
+
     def _classify(self, response: FetchResponse) -> FetchResponse:
         status = response.status
         if status == 304:
@@ -257,11 +316,13 @@ class Fetcher:
                 await self._sleep(delay + random.uniform(0, delay / 2))
         raise FetchError(FetchErrorKind.TRANSIENT, f"{last_error} after {self._retries + 1} tries")
 
-    async def _request(self, url: str, headers: dict[str, str]) -> FetchResponse:
+    async def _request(
+        self, url: str, headers: dict[str, str], *, method: str = "GET"
+    ) -> FetchResponse:
         host = urlsplit(url).netloc.lower()
         async with self._slots:
             await self._limiter.wait(host)
-            async with self._client.stream("GET", url, headers=headers) as response:
+            async with self._client.stream(method, url, headers=headers) as response:
                 declared = response.headers.get("content-length")
                 if declared and declared.isdigit() and int(declared) > self._max_bytes:
                     raise FetchError(

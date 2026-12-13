@@ -27,9 +27,18 @@ class FeedEntry:
     publisher: str | None = None
 
 
+@dataclass(frozen=True)
+class JobPosting:
+    external_id: str
+    title: str
+    location: str | None
+    team: str | None
+    url: str | None
+
+
 @dataclass
 class FetchResult:
-    """What an adapter found. Exactly one of `text` or `entries` is used, by kind."""
+    """What an adapter found. One of `text`, `entries` or `roles` is used, by kind."""
 
     final_url: str
     not_modified: bool = False
@@ -37,6 +46,7 @@ class FetchResult:
     last_modified: str | None = None
     text: str | None = None  # page main text
     entries: list[FeedEntry] = field(default_factory=list)
+    roles: list[JobPosting] | None = None  # every open role on a job board
 
 
 class SourceAdapter(Protocol):

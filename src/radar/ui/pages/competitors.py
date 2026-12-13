@@ -7,7 +7,7 @@ from sqlmodel import Session
 
 from radar import pipeline
 from radar.db import repo
-from radar.db.models import Source
+from radar.db.models import Competitor, Source
 from radar.enums import CompetitorStatus, Priority, RunTrigger, SourceLabel, SourceStatus
 from radar.labels import LABEL_NAMES
 from radar.sources.inspect import NOT_YET_LABELS
@@ -45,6 +45,18 @@ def show_flash() -> None:
         st.error(message)
 
 
+def start_discovery(competitor_id: int) -> None:
+    run_id = pipeline.discover(engine, settings, [competitor_id])
+    if run_id is None:
+        flash(
+            "warning",
+            "A check is running, so Radar could not look for sources now. "
+            "Use Find more sources when it finishes.",
+        )
+    else:
+        st.session_state[ACTIVE_RUN] = run_id
+
+
 def start_check(
     source_ids: list[int] | None = None, competitor_ids: list[int] | None = None
 ) -> None:
@@ -72,10 +84,24 @@ def run_status() -> None:
     mine = st.session_state.get(ACTIVE_RUN)
     if progress is None:
         return
-    if progress.running:
+    finding = pipeline.discovering(engine)
+    if progress.running and finding:
+        with Session(engine) as session:
+            domains = [repo.get_competitor(session, i).domain for i in finding
+                       if session.get(Competitor, i) is not None]  # fmt: skip
+        st.info(f"Looking for sources on {', '.join(domains)}…")
+    elif progress.running:
         fetch = next((s for s in progress.stages if s.stage == "fetch"), None)
         counts = f" {fetch.done + fetch.failed}/{fetch.total} sources" if fetch else ""
         st.info(f"Checking sources…{counts}")
+    elif mine == progress.run.id and any(s.stage == "discover" for s in progress.stages):
+        del st.session_state[ACTIVE_RUN]
+        found = next(s for s in progress.stages if s.stage == "discover")
+        if found.failed:
+            flash("warning", "Could not finish looking for sources. Try Find more sources.")
+        else:
+            flash("success", "Found sources to propose. Approve the ones Radar should watch.")
+        st.rerun(scope="app")
     elif mine == progress.run.id:
         del st.session_state[ACTIVE_RUN]
         fetch = next((s for s in progress.stages if s.stage == "fetch"), None)
@@ -123,7 +149,9 @@ def add_competitor_form() -> None:
                     st.error(str(exc))
                     return
             st.session_state[SELECTED] = c.id
-            flash("success", f"Added {c.name}. Now add the pages Radar should watch.")
+            flash("success", f"Added {c.name}. Radar is looking for its sources.")
+            assert c.id is not None
+            start_discovery(c.id)
             st.rerun()
 
 
@@ -197,7 +225,10 @@ def add_source_form(competitor_id: int) -> None:
     ):
         label = st.selectbox("Type", ADDABLE_LABELS, format_func=lambda lbl: LABEL_NAMES[lbl])
         url = st.text_input("URL", placeholder="https://acme.io/changelog")
-        st.caption("If the page has an RSS feed, Radar uses it: feeds are more reliable.")
+        st.caption(
+            "If the page has an RSS feed, Radar uses it: feeds are more reliable. For a job "
+            "board, give the Greenhouse or Lever board, or the careers page that links to it."
+        )
         if st.form_submit_button("Add", type="primary"):
             with st.spinner("Checking the page…"):
                 try:
@@ -231,7 +262,7 @@ def sources_view(competitor_id: int) -> None:
         proposed = repo.proposed_source_ids(session, competitor_id)
 
     st.subheader(f"Sources: {competitor.name}")
-    toolbar = st.columns([1.4, 1.2, 1.2, 4])
+    toolbar = st.columns([1.4, 1.2, 1.3, 1.2, 3])
     if proposed and toolbar[0].button(f"Approve all proposed ({len(proposed)})"):
         refused = pipeline.approve_sources(engine, settings, proposed)
         if refused:
@@ -239,12 +270,24 @@ def sources_view(competitor_id: int) -> None:
         st.rerun()
     with toolbar[1]:
         add_source_form(competitor_id)
-    if sources and toolbar[2].button("Check all now", help="Fetch every approved source now"):
+    finding = competitor_id in pipeline.discovering(engine)
+    if toolbar[2].button(
+        "Find more sources",
+        disabled=finding,
+        help="Look again for the competitor's changelog, blog, pricing page, newsroom, "
+        "job board and news",
+    ):
+        start_discovery(competitor_id)
+        st.rerun()
+    if sources and toolbar[3].button("Check all now", help="Fetch every approved source now"):
         start_check(competitor_ids=[competitor_id])
         st.rerun()
 
     if not sources:
-        st.info("No sources yet. Add the competitor's changelog, blog, pricing page or newsroom.")
+        st.info(
+            "No sources yet. Use Find more sources, or add the competitor's changelog, blog, "
+            "pricing page or newsroom."
+        )
         return
 
     rows = [

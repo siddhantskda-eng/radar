@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
 from radar.db import repo
+from radar.db.models import Run
 from radar.db.session import open_db
-from radar.enums import FetchMethod, SourceKind, SourceLabel, SourceStatus
+from radar.enums import FetchMethod, RunTrigger, SourceKind, SourceLabel, SourceStatus
 
 PAGE = str(
     Path(__file__).resolve().parents[1] / "src" / "radar" / "ui" / "pages" / "competitors.py"
@@ -373,3 +375,31 @@ def test_app_shell_has_profile_page() -> None:
     assert not at.exception
     at.switch_page(PROFILE).run()  # type: ignore[attr-defined]
     assert at.title[0].value == "Your product"
+
+
+def test_find_more_sources_button_and_discovery_progress(tmp_path: Path) -> None:
+    engine = open_db(tmp_path / "data" / "radar.db")
+    with Session(engine) as s:
+        c = repo.add_competitor(s, name="Acme", domain="acme.io")
+        competitor_id = c.id
+
+    at = AppTest.from_file(PAGE, default_timeout=30)
+    at.session_state["competitors.selected"] = competitor_id
+    at.run()
+    assert not at.exception
+    find = next(b for b in at.button if b.label == "Find more sources")
+    assert not find.disabled
+    assert "Use Find more sources" in page_text(at)
+
+    # A discovery for this competitor is running: progress shows, the button waits.
+    with Session(engine) as s:
+        s.add(
+            Run(
+                trigger=RunTrigger.MANUAL, params_json=json.dumps({"discover_ids": [competitor_id]})
+            )
+        )
+        s.commit()
+    at.run()
+    assert not at.exception
+    assert "Looking for sources on acme.io…" in page_text(at)
+    assert next(b for b in at.button if b.label == "Find more sources").disabled

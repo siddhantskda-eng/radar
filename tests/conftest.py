@@ -5,6 +5,7 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 import structlog
 from sqlalchemy import Engine
@@ -23,6 +24,19 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RADAR_CONFIG", str(tmp_path / "config.yaml"))
     return tmp_path
+
+
+def _offline(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError(f"tests do not use the network ({request.url})", request=request)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fetcher built without a fake transport (for example by a page that starts a run in
+    the background) gets one that refuses every request instead of reaching the internet."""
+    monkeypatch.setattr(
+        "radar.sources.web.fetcher.default_transport", lambda: httpx.MockTransport(_offline)
+    )
 
 
 @pytest.fixture

@@ -36,12 +36,18 @@ class StageResult:
     ok: bool = True
     detail: str = ""
     counts: dict[str, int] = field(default_factory=dict)
+    # Set when an item could not run its LLM step because the budget is spent: the item is
+    # not recorded (it runs again when there is budget), the stage's other items go on, and
+    # the run ends `stopped_budget` with this note.
+    budget_deferred: str | None = None
 
 
 class Stage(Protocol):
     name: str
     version: str
     needs_llm: bool  # skipped, with a note, when no LLM is configured
+    # A stage may also set `uses_llm = True`: it runs without an LLM, but gets one when
+    # configured (discover's agent, detect's pricing extraction).
     needs_mailer: bool  # skipped, with a note, when email is not configured
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:

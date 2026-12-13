@@ -255,7 +255,7 @@ def test_failing_source_does_not_block_others(engine: Engine, settings: Settings
 
 
 def test_unsupported_kind_is_skipped_quietly(engine: Engine, settings: Settings) -> None:
-    sid = add(engine, "https://boards.greenhouse.io/acme", SourceKind.JOBS)
+    sid = add(engine, "https://mail.acme.io/inbox", SourceKind.IMAP)  # P1
     r = run(engine, settings, FakeWeb())
     assert r.status is RunStatus.DONE
     assert source(engine, sid).status is SourceStatus.APPROVED

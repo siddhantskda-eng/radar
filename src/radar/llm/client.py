@@ -7,16 +7,20 @@
 - A schema validation failure is retried once with the error appended.
 - 429 and 5xx responses are retried by the SDK (3 attempts, jittered backoff).
 - Requests are sent with `store=False`, so OpenAI does not keep them for later retrieval.
+- `LLM.agent` runs a function-calling loop over read-only tools until the model calls the
+  final tool, whose arguments are validated against a schema. Tool calls are capped; after
+  the cap only the final tool is offered. Every turn is budget-checked and logged.
 """
 
 from __future__ import annotations
 
+import json
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import structlog
 from pydantic import BaseModel, ValidationError
@@ -67,12 +71,58 @@ class LLMIncomplete(LLMError):
     """The answer was cut off or did not parse. Retried on the next run."""
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    call_id: str
+    name: str
+    arguments: str  # JSON text
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One model answer in an agent loop: tool calls, and any text it wrote."""
+
+    calls: list[ToolCall] = field(default_factory=list)
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class Tool:
+    """A function the agent may call. `run` gets the parsed arguments and returns the text
+    the model sees; errors it raises are returned to the model as text."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]  # JSON schema, strict: every property required, no extras
+    run: Callable[[dict[str, Any]], Awaitable[str]] | None = None  # None: the final tool
+
+    def spec(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.parameters,
+            "strict": True,
+        }
+
+
 class Backend(Protocol):
     async def parse(
         self, *, model: str, instructions: str, input: str, schema: type[T], cache_key: str
     ) -> tuple[T, Usage]: ...
 
     async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]: ...
+
+    async def respond(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        items: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str | None,
+        cache_key: str,
+    ) -> tuple[Turn, Usage]: ...
 
     async def aclose(self) -> None: ...
 
@@ -116,6 +166,47 @@ class OpenAIBackend:
         if parsed is None:
             raise LLMIncomplete("no structured output in the answer", usage=usage)
         return parsed, usage
+
+    async def respond(
+        self,
+        *,
+        model: str,
+        instructions: str,
+        items: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_choice: str | None,
+        cache_key: str,
+    ) -> tuple[Turn, Usage]:
+        """One turn of function calling. The conversation is resent each turn (store=False)
+        without reasoning items, which the API does not require."""
+        choice: Any = {"type": "function", "name": tool_choice} if tool_choice else "auto"
+        response = await self._client.responses.create(
+            model=model,
+            instructions=instructions,
+            input=items,  # type: ignore[arg-type]
+            tools=tools,  # type: ignore[arg-type]
+            tool_choice=choice,
+            prompt_cache_key=cache_key,
+            store=False,
+        )
+        usage = _usage(response.usage)
+        calls: list[ToolCall] = []
+        for item in response.output:
+            if getattr(item, "type", None) == "function_call":
+                calls.append(
+                    ToolCall(
+                        call_id=str(getattr(item, "call_id", "")),
+                        name=str(getattr(item, "name", "")),
+                        arguments=str(getattr(item, "arguments", "") or "{}"),
+                    )
+                )
+            for part in getattr(item, "content", None) or []:
+                if getattr(part, "type", None) == "refusal":
+                    raise LLMRefusal(f"the model refused: {part.refusal}", usage=usage)
+        if response.status == "incomplete" and not calls:
+            reason = getattr(response.incomplete_details, "reason", None) or "unknown"
+            raise LLMIncomplete(f"incomplete answer ({reason})", usage=usage)
+        return Turn(calls=calls, text=response.output_text or ""), usage
 
     async def embed(self, *, model: str, texts: list[str]) -> tuple[list[list[float]], Usage]:
         response = await self._client.embeddings.create(model=model, input=texts)
@@ -192,6 +283,76 @@ class LLM:
             self._record(stage, model, prompt.id, usage, started)
             return result
         raise AssertionError("unreachable")
+
+    async def agent(
+        self,
+        *,
+        tier: Tier,
+        prompt: Prompt,
+        input: str,
+        tools: list[Tool],
+        final: Tool,
+        schema: type[T],
+        stage: str,
+        max_tool_calls: int = 10,
+    ) -> T:
+        """Run the tools the model asks for until it calls `final`; return its validated
+        arguments. Raises LLMIncomplete if it never submits a valid answer."""
+        model = self.model_for(tier)
+        by_name = {t.name: t for t in tools}
+        items: list[dict[str, Any]] = [{"role": "user", "content": input}]
+        used = 0
+        invalid = 0
+        force = max_tool_calls == 0
+        for _ in range(max_tool_calls + 4):
+            self.check_budget()
+            offered = [final] if force else [*tools, final]
+            started = time.monotonic()
+            try:
+                turn, usage = await self.backend.respond(
+                    model=model,
+                    instructions=prompt.text,
+                    items=items,
+                    tools=[t.spec() for t in offered],
+                    tool_choice=final.name if force else None,
+                    cache_key=prompt.id,
+                )
+            except LLMError as exc:
+                self._record(stage, model, prompt.id, exc.usage, started)
+                raise
+            self._record(stage, model, prompt.id, usage, started)
+            if not turn.calls:
+                if force:
+                    raise LLMIncomplete("the agent did not submit an answer")
+                if turn.text:
+                    items.append({"role": "assistant", "content": turn.text})
+                force = True
+                continue
+            for call in turn.calls:
+                items.append(
+                    {"type": "function_call", "call_id": call.call_id, "name": call.name,
+                     "arguments": call.arguments}
+                )  # fmt: skip
+                if call.name == final.name:
+                    try:
+                        return schema.model_validate_json(call.arguments)
+                    except ValidationError as exc:
+                        invalid += 1
+                        if invalid > 1:
+                            raise LLMIncomplete(f"the agent's answer is invalid: {exc}") from exc
+                        output = f"Invalid answer, fix it and submit again: {exc}"
+                elif call.name not in by_name:
+                    output = f"Unknown tool {call.name!r}."
+                elif used >= max_tool_calls:
+                    output = f"Tool limit reached. Call {final.name} now with what you have."
+                else:
+                    used += 1
+                    output = await _run_tool(by_name[call.name], call.arguments)
+                items.append(
+                    {"type": "function_call_output", "call_id": call.call_id, "output": output}
+                )
+            force = force or used >= max_tool_calls
+        raise LLMIncomplete("the agent used too many turns without submitting")
 
     @property
     def can_embed(self) -> bool:
@@ -289,6 +450,18 @@ class LLM:
 
     async def aclose(self) -> None:
         await self.backend.aclose()
+
+
+async def _run_tool(tool: Tool, arguments: str) -> str:
+    assert tool.run is not None
+    try:
+        args = json.loads(arguments or "{}")
+        if not isinstance(args, dict):
+            return "Error: arguments must be a JSON object."
+        return await tool.run(args)
+    except Exception as exc:  # a tool failure is information for the model, not a crash
+        log.info("agent_tool_error", tool=tool.name, error=f"{exc.__class__.__name__}: {exc}")
+        return f"Error: {exc.__class__.__name__}: {exc}"
 
 
 LLMFactory = Callable[[Settings, Engine, int], "LLM | None"]

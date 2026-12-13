@@ -143,6 +143,7 @@ def test_background_run_finishes(engine: Engine, tmp_path: Path) -> None:
     progress = pipeline.run_progress(engine, run_id)
     assert progress is not None and progress.run.status is RunStatus.DONE
     assert [s.stage for s in progress.stages] == [
+        "discover",
         "fetch",
         "detect",
         "classify",
