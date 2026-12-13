@@ -49,6 +49,36 @@ def test_doctor_offline_exit_code(tmp_path: Path) -> None:
     assert "failed" in result.output
 
 
+def test_competitor_and_source_commands(tmp_path: Path) -> None:
+    assert (
+        runner.invoke(app, ["competitor", "add", "Acme", "acme.io", "--priority", "high"]).exit_code
+        == 0
+    )
+    listed = runner.invoke(app, ["competitor", "list"])
+    assert "acme.io" in listed.output and "high" in listed.output
+
+    dup = runner.invoke(app, ["competitor", "add", "Acme", "www.acme.io"])
+    assert dup.exit_code == 1 and "already" in dup.output
+
+    assert runner.invoke(app, ["competitor", "pause", "1"]).exit_code == 0
+    assert "paused" in runner.invoke(app, ["competitor", "list"]).output
+
+    empty = runner.invoke(app, ["source", "list", "1"])
+    assert "No sources yet" in empty.output
+    missing = runner.invoke(app, ["source", "list", "99"])
+    assert missing.exit_code == 1
+
+    assert runner.invoke(app, ["competitor", "remove", "1", "--yes"]).exit_code == 0
+    assert "No competitors yet" in runner.invoke(app, ["competitor", "list"]).output
+
+
+def test_run_with_nothing_due(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["run"])
+    assert result.exit_code == 0, result.output
+    assert "fetch" in result.output and "0/0" in result.output
+    assert "done" in result.output
+
+
 def test_packaged_profile_template_matches_example() -> None:
     packaged = REPO / "src" / "radar" / "profile" / "template.md"
     assert packaged.read_text(encoding="utf-8") == (REPO / "profile.example.md").read_text(

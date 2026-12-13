@@ -75,13 +75,16 @@ radar/
   profile.example.md        # template for the user's product profile
   .env.example              # OPENAI_API_KEY, SMTP or provider key, LINK_SECRET
   src/radar/
-    cli.py                  # Typer: init, serve, ui, run, stage, discover, eval, demo, doctor, purge
+    cli.py                  # Typer: init, serve, ui, run, stage, discover, eval, demo, doctor, purge,
+                            #   competitor (add/list/pause/resume/remove), source (add/list/approve/reject/remove)
     doctor.py               # setup checks behind `radar doctor`
     enums.py                # shared enums (event types, statuses, kinds)
     logs.py                 # structlog JSON file + console setup
     settings.py             # Pydantic Settings: config.yaml + env
     scheduler.py            # APScheduler: 5-minute tick (due sources, due digests), retention
     pipeline/
+      __init__.py           # the service API: start_run, cancel, run_progress, add_source, approve_sources
+      lock.py               # run_lock: atomic acquire, heartbeat, stale takeover
       runner.py             # runs stages, writes run + progress rows, budget guard
       registry.py           # ordered stage list and dependencies
     stages/
@@ -89,6 +92,9 @@ radar/
     sources/
       base.py               # SourceAdapter protocol, FetchResult, rate limiter
       candidates.py         # code-side discovery: links, sitemap, feeds, path probes, ATS detection
+      inspect.py            # manual add: feed or page, the page's own section feed, robots, readable text
+      registry.py           # SourceKind -> adapter
+      text.py               # HTML -> main text (trafilatura), feed HTML -> text, hashing
       feed.py               # RSS / Atom
       page.py               # HTML snapshot + main-text extraction
       pricing.py            # pricing page fetch; PricingTable extraction is called from detect
@@ -201,6 +207,7 @@ class SourceAdapter(Protocol):
 - checks `robots.txt` per host (cached 24 hours) and skips disallowed paths;
 - per-host limit 1 request per second, global concurrency 8, 20 s timeout, max 2 MB per page;
 - user agent `RadarBot/1.0 (+<repo URL>)`, no personal details;
+- follows redirects itself (max 5) so robots.txt is checked on every hop;
 - honours ETag and Last-Modified; 304 means no change;
 - never sends cookies or credentials; a 401, 403 or CAPTCHA page marks the source `broken` with the reason, and the source is not retried until the next day.
 
@@ -215,6 +222,8 @@ class SourceAdapter(Protocol):
 5. Store a `change` row: source, before and after snapshot ids, added text, removed text, size. Removals are kept: a change whose only text is removed (a plan, partner or feature taken away) is a valid change.
 
 Feed, news, jobs and imap changes skip steps 1 to 4: each new item is a change with its own text.
+
+**Manual sources.** When the user adds a URL, `sources/inspect.py` fetches it: a feed is stored as a feed; for a blog, changelog or newsroom page, a feed for that page's own section (advertised under its path, or at `<page>/feed/`) is used instead of the page. A site-wide feed is used only for a blog page or the site root, because a changelog page often advertises the site's blog feed. Pages with no readable text (JavaScript-only) and pages robots.txt disallows are refused with a message.
 
 ## LLM layer
 
@@ -358,7 +367,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `competitor` | id, name, domain, priority, notes, status (active, paused), created_at | unique(domain) | |
 | `source` | id, competitor_id, kind, label (changelog, blog, pricing, homepage, newsroom, partners, integrations, docs, job board, news search, newsletter, other: the UI's Type column), url, method, status (proposed, approved, rejected, broken), reason, etag, last_modified, last_fetched_at, next_fetch_at, baseline_at, last_change_at, fail_count, last_error | unique(competitor_id, url); index(status, next_fetch_at) | Only `approved` is fetched |
 | `snapshot` | id, source_id, fetched_at, content_hash, text_path, pricing_json | index(source_id, fetched_at) | Text stored under `data/snapshots/`, purged after 90 days except the latest per source |
-| `feed_item` | id, source_id, guid, url, title, publisher, published_at, text_path, is_baseline | unique(source_id, guid) | Feed, news, imap items |
+| `feed_item` | id, source_id, guid, url, title, publisher, published_at, text_path, is_baseline, is_catch_up, first_seen_at | unique(source_id, guid) | Feed, news, imap items |
 | `job_role` | id, source_id, external_id, title, location, team, job_url, first_seen_at, closed_at, is_baseline | unique(source_id, external_id) | Shared shape with Scout |
 | `change` | id, source_id, before_snapshot_id, after_snapshot_id, feed_item_id, added_text, removed_text, size, catch_up, detected_at | index(source_id); index(detected_at) | |
 | `candidate_event` | id, change_id, event_type, title, summary, entities_json, evidence_quote, evidence_side, effective_date, prompt_version | unique(change_id) | Dropped if evidence check fails |
@@ -374,7 +383,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `run_lock` | id (always 1), run_id, holder (process id + host), heartbeat_at | primary key(id) | One run at a time across the scheduler and UI processes |
 | `llm_call` | id, run_id, stage, model, prompt_version, input_tokens, cached_input_tokens, output_tokens, cost_usd, latency_ms, created_at | index(run_id) | Feeds Runs page costs; cached tokens are billed at a lower rate |
 
-**Views.** `v_events` joins events with competitor, source count, latest email status and feedback for the Events page. `v_competitors` adds source counts, health and 30-day event counts.
+**Views.** `v_events` joins events with competitor, source count, latest email status and feedback for the Events page. Competitor counts, health and 30-day event counts are computed in `repo.competitors_overview` rather than a view (at most 10 competitors).
 
 ## UI
 

@@ -164,7 +164,10 @@ class FeedItem(SQLModel, table=True):
     publisher: str | None = None
     published_at: datetime | None = _ts_opt()
     text_path: str | None = None
+    # Found on the source's first fetch. Older items stay baseline (never events); items
+    # published within baseline.catch_up_days are catch-up (digest only, never instant).
     is_baseline: bool = False
+    is_catch_up: bool = False
     first_seen_at: datetime = _ts()
 
 

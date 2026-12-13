@@ -38,6 +38,13 @@ def make_engine(db_path: Path) -> Engine:
     return engine
 
 
+def open_db(db_path: Path) -> Engine:
+    """Engine for the app's database, migrated to the latest schema (idempotent)."""
+    engine = make_engine(db_path)
+    migrate(engine)
+    return engine
+
+
 @contextmanager
 def session_scope(engine: Engine) -> Iterator[Session]:
     """A session that commits on success and rolls back on error."""

@@ -1,0 +1,251 @@
+"""Database reads and writes used by the UI, CLI and pipeline. No network access here."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from urllib.parse import urlsplit
+
+from sqlalchemy import func
+from sqlmodel import Session, col, select
+
+from radar.db.models import Competitor, Event, Source
+from radar.db.types import utcnow
+from radar.enums import (
+    CompetitorStatus,
+    FetchMethod,
+    Priority,
+    SourceKind,
+    SourceLabel,
+    SourceStatus,
+)
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+class RepoError(ValueError):
+    """A request the data rules refuse; the message is shown to the user."""
+
+
+# --- Competitors ---------------------------------------------------------------------------
+
+
+def normalize_domain(value: str) -> str:
+    """'https://www.Acme.io/pricing' -> 'acme.io'."""
+    raw = value.strip().lower()
+    if "://" not in raw:
+        raw = "https://" + raw
+    host = urlsplit(raw).hostname or ""
+    host = host.removeprefix("www.").rstrip(".")
+    if not _DOMAIN_RE.match(host):
+        raise RepoError(f"{value!r} is not a domain, such as acme.io")
+    return host
+
+
+def add_competitor(
+    session: Session,
+    *,
+    name: str,
+    domain: str,
+    priority: Priority = Priority.NORMAL,
+    notes: str = "",
+    max_competitors: int = 10,
+) -> Competitor:
+    name = name.strip()
+    if not name:
+        raise RepoError("Name is required")
+    normalized = normalize_domain(domain)
+    if session.exec(select(Competitor).where(Competitor.domain == normalized)).first():
+        raise RepoError(f"{normalized} is already a competitor")
+    count = session.exec(select(func.count()).select_from(Competitor)).one()
+    if count >= max_competitors:
+        raise RepoError(
+            f"You already track {count} competitors, the limit in limits.max_competitors"
+        )
+    competitor = Competitor(name=name, domain=normalized, priority=priority, notes=notes.strip())
+    session.add(competitor)
+    session.commit()
+    session.refresh(competitor)
+    return competitor
+
+
+def get_competitor(session: Session, competitor_id: int) -> Competitor:
+    competitor = session.get(Competitor, competitor_id)
+    if competitor is None:
+        raise RepoError(f"No competitor with id {competitor_id}")
+    return competitor
+
+
+def set_competitor_status(session: Session, competitor_id: int, status: CompetitorStatus) -> None:
+    competitor = get_competitor(session, competitor_id)
+    competitor.status = status
+    session.add(competitor)
+    session.commit()
+
+
+def remove_competitor(session: Session, competitor_id: int) -> None:
+    """Deletes the competitor with its sources, snapshots and events (cascade)."""
+    session.delete(get_competitor(session, competitor_id))
+    session.commit()
+
+
+@dataclass(frozen=True)
+class CompetitorOverview:
+    competitor: Competitor
+    sources: int  # approved or broken: the ones Radar fetches
+    proposed: int
+    broken: int
+    events_30d: int
+    last_change_at: datetime | None
+    last_fetched_at: datetime | None
+
+    @property
+    def health(self) -> str:
+        """green: all fetched sources OK; amber: some broken; grey: paused or nothing to fetch."""
+        if self.competitor.status is CompetitorStatus.PAUSED or self.sources == 0:
+            return "grey"
+        return "amber" if self.broken else "green"
+
+
+def competitors_overview(
+    session: Session, *, now: datetime | None = None
+) -> list[CompetitorOverview]:
+    now = now or utcnow()
+    competitors = session.exec(select(Competitor).order_by(col(Competitor.name))).all()
+    sources = session.exec(select(Source)).all()
+    since = now - timedelta(days=30)
+    events = session.exec(
+        select(Event.competitor_id, func.count())
+        .where(Event.first_seen_at >= since, col(Event.noise_flag).is_(False))
+        .group_by(col(Event.competitor_id))
+    ).all()
+    events_by_competitor = dict(events)
+
+    result = []
+    for c in competitors:
+        own = [s for s in sources if s.competitor_id == c.id]
+        fetched = [s for s in own if s.status in (SourceStatus.APPROVED, SourceStatus.BROKEN)]
+        changes = [s.last_change_at for s in own if s.last_change_at]
+        fetch_times = [s.last_fetched_at for s in own if s.last_fetched_at]
+        result.append(
+            CompetitorOverview(
+                competitor=c,
+                sources=len(fetched),
+                proposed=sum(s.status is SourceStatus.PROPOSED for s in own),
+                broken=sum(s.status is SourceStatus.BROKEN for s in own),
+                events_30d=events_by_competitor.get(c.id or 0, 0),
+                last_change_at=max(changes, default=None),
+                last_fetched_at=max(fetch_times, default=None),
+            )
+        )
+    return result
+
+
+# --- Sources -------------------------------------------------------------------------------
+
+
+def normalize_url(value: str) -> str:
+    url = value.strip()
+    if "://" not in url:
+        url = "https://" + url
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RepoError(f"{value!r} is not a web address")
+    if parts.username or parts.password:
+        raise RepoError("Addresses with a username or password are not allowed")
+    # Lowercase scheme and host; keep path and query as given; drop the fragment.
+    netloc = parts.netloc.lower()
+    path = parts.path or "/"
+    return f"{parts.scheme.lower()}://{netloc}{path}" + (f"?{parts.query}" if parts.query else "")
+
+
+def add_source(
+    session: Session,
+    *,
+    competitor_id: int,
+    url: str,
+    kind: SourceKind,
+    method: FetchMethod,
+    label: SourceLabel,
+    status: SourceStatus = SourceStatus.APPROVED,
+    reason: str = "Added by you",
+) -> Source:
+    get_competitor(session, competitor_id)
+    normalized = normalize_url(url)
+    existing = session.exec(
+        select(Source).where(Source.competitor_id == competitor_id, Source.url == normalized)
+    ).first()
+    if existing:
+        raise RepoError(f"{normalized} is already a source for this competitor")
+    source = Source(
+        competitor_id=competitor_id,
+        url=normalized,
+        kind=kind,
+        method=method,
+        label=label,
+        status=status,
+        reason=reason,
+        # Approved sources are due at once; proposed ones get a time when approved.
+        next_fetch_at=utcnow() if status is SourceStatus.APPROVED else None,
+    )
+    session.add(source)
+    session.commit()
+    session.refresh(source)
+    return source
+
+
+def sources_for(session: Session, competitor_id: int) -> list[Source]:
+    order = {
+        SourceStatus.BROKEN: 0, SourceStatus.PROPOSED: 1,
+        SourceStatus.APPROVED: 2, SourceStatus.REJECTED: 3,
+    }  # fmt: skip
+    rows = session.exec(
+        select(Source).where(Source.competitor_id == competitor_id).order_by(col(Source.id))
+    ).all()
+    return sorted(rows, key=lambda s: order[s.status])
+
+
+def get_source(session: Session, source_id: int) -> Source:
+    source = session.get(Source, source_id)
+    if source is None:
+        raise RepoError(f"No source with id {source_id}")
+    return source
+
+
+def set_source_status(session: Session, source_ids: list[int], status: SourceStatus) -> int:
+    """Approve, reject or mark sources. Approving makes the source due now. Returns count."""
+    if status is SourceStatus.BROKEN:
+        raise RepoError("Sources are marked broken by fetching, not by hand")
+    count = 0
+    for source_id in source_ids:
+        source = get_source(session, source_id)
+        if source.status is status:
+            continue
+        source.status = status
+        if status is SourceStatus.APPROVED:
+            source.next_fetch_at = utcnow()
+            source.fail_count = 0
+            source.last_error = None
+        session.add(source)
+        count += 1
+    session.commit()
+    return count
+
+
+def remove_sources(session: Session, source_ids: list[int]) -> int:
+    count = 0
+    for source_id in source_ids:
+        session.delete(get_source(session, source_id))
+        count += 1
+    session.commit()
+    return count
+
+
+def proposed_source_ids(session: Session, competitor_id: int) -> list[int]:
+    rows = session.exec(
+        select(Source.id).where(
+            Source.competitor_id == competitor_id, Source.status == SourceStatus.PROPOSED
+        )
+    ).all()
+    return [r for r in rows if r is not None]

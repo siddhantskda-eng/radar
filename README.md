@@ -5,7 +5,8 @@ change, a partnership, a campaign, a hiring push or a new market. Radar watches 
 sources you approve, detects real changes, groups duplicates into one event, scores each
 event against your own product, and emails a short brief with the evidence.
 
-> Status: early development (build step 1 of 9: skeleton, settings, database, `radar doctor`).
+> Status: early development (build steps 1 and 2 of 9: skeleton, database, `radar doctor`;
+> competitors, sources, fetching with baseline, run lock, Competitors page).
 > See [PRD.md](PRD.md), [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Quick start
@@ -17,6 +18,11 @@ cp .env.example .env                        # then fill OPENAI_API_KEY and LINK_
 echo "LINK_SECRET=$(openssl rand -hex 32)" >> .env
 uv run radar init                           # creates data/, the database and data/profile.md
 uv run radar doctor                         # checks your setup
+
+uv run radar competitor add Acme acme.io --priority high
+uv run radar source add 1 https://acme.io/changelog --type changelog
+uv run radar run                            # fetches sources that are due
+uv run radar ui                             # web UI at http://localhost:8501
 ```
 
 ## Development
