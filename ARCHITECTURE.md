@@ -72,6 +72,7 @@ radar/
   pyproject.toml            # uv project, entry point: radar = radar.cli:app
   Dockerfile  docker-compose.yml  .dockerignore
   docs/deploy.md            # Docker Compose, HTTPS for email links (Caddy), keeping the UI private
+  LICENSE  PRIVACY.md  ACCEPTABLE_USE.md
   config.example.yaml       # schedule, weights, thresholds, models, limits, email
   profile.example.md        # template for the user's product profile
   .env.example              # OPENAI_API_KEY, SMTP or provider key, LINK_SECRET
@@ -85,6 +86,8 @@ radar/
     logs.py                 # structlog JSON file + console setup
     settings.py             # Pydantic Settings: config.yaml + env
     __main__.py             # `python -m radar` (how `radar serve` starts its children)
+    evals.py                # `radar eval`: runs the cases through the real stages, writes evals/results.md
+    demo.py                 # `radar demo`: synthetic dataset in data-demo/ (fictional .example companies)
     scheduler.py            # APScheduler: 5-minute tick (due sources, due digests), retention; data/scheduler.json
     pipeline/
       __init__.py           # the service API: start_run, cancel, run_progress, add_source, approve_sources
@@ -139,7 +142,7 @@ radar/
       pages/events.py  competitors.py  alerts.py  profile.py  runs.py  setup.py
       components/event_panel.py  diff_view.py  badges.py
   data/                     # gitignored: radar.db, profile.md, profiles/, snapshots/, logs/
-  evals/                    # labelled changes + eval runner
+  evals/                    # cases/*.yaml (86 labelled cases), README.md, results.md; runner is src/radar/evals.py
   tests/                    # unit, adapter fixtures, email snapshots, end-to-end
   docs/                     # architecture, email setup (SPF/DKIM/DMARC), compliance, deploy
 ```
@@ -230,10 +233,10 @@ class SourceAdapter(Protocol):
 1. **Normalize** (`detect/normalize.py`): split the extracted text into blocks (one per paragraph, heading or table row). Each block keeps its original text and gets a comparison key: Unicode NFKC, lowercased, whitespace collapsed, and volatile tokens replaced by a placeholder: dates in any common format, times, relative times ("3 hours ago"), "© <year>", reading times, UUIDs and long opaque ids, social-proof counters (only 1,000+ or "10k+" followed by a count noun; "up to 10 users" is a plan limit and stays), and `detect.ignore_patterns`. Pricing pages never mask counters. Blocks that are only a volatile token plus filler ("Last updated: …", "© 2026 Acme Inc. All rights reserved.") and cookie-banner lines are dropped. Prices, limits and version numbers are never masked.
 2. **Hash:** fetch stores a new snapshot only when the extracted text's SHA-256 differs, so detect only sees snapshots that changed.
 3. **Diff** (`detect/diff.py`) block keys with `difflib.SequenceMatcher`. Within a replaced range, an old and a new block with similarity ≥ 0.6 are one *edited* block; others are added or removed. A block removed in one place and added unchanged in another only *moved* and cancels out.
-4. **Cosmetic filter:** the change size counts meaningful characters (letters and digits, placeholders excluded): whole added and removed blocks, but only the characters that actually changed inside an edited block, so a typo fix in a long paragraph stays small. Drop the change if the keys are identical, if only the order changed, or if the size is under `detect.min_chars` (default 40), unless a number changed inside an edited block ("$29" → "$39").
+4. **Cosmetic filter:** the change size counts meaningful characters (letters and digits, placeholders excluded): whole added and removed blocks, but only the characters that actually changed inside an edited block, so a typo fix in a long paragraph stays small. Drop the change if the keys are identical, if only the order changed, or if the size is under `detect.min_chars` (default 40), unless the diff is short but important: a number changed inside an edited block ("$29" → "$39"), a whole added or removed block contains a number (a removed "Free: $0" plan line), a whole block of at least 20 meaningful characters was added or removed (a sentence, not a navigation label), or an edit added a capitalized name that is not the first word of a sentence (a new partner or region in a list). The last three rules came from the evals' first run.
 5. Store a `change` row: source, before and after snapshot ids, added text (new blocks plus the new wording of edited blocks, where evidence quotes come from), removed text, size. Removals are kept: a change whose only text is removed (a plan, partner or feature taken away) is a valid change. Detect also sets `source.last_change_at`. Unique partial indexes allow at most one change per snapshot and per feed item, so a re-run never duplicates.
 
-Feed, news, jobs and imap changes skip steps 1 to 4: each new item that is not baseline is a change whose text is the title plus the item's text; catch-up items become catch-up changes and do not move `last_change_at`. Until build step 4 adds `PricingTable` extraction, pricing pages use the text diff above (with counters kept).
+Feed, news, jobs and imap changes skip steps 1 to 4: each new item that is not baseline is a change whose text is the title plus the item's text; catch-up items become catch-up changes and do not move `last_change_at`. Pricing pages use the text diff above (with counters kept) to decide whether to extract a new `PricingTable`; see the `pricing` row under Source adapters.
 
 **Manual sources.** When the user adds a URL, `sources/inspect.py` fetches it: a feed is stored as a feed; for a blog, changelog or newsroom page, a feed for that page's own section (advertised under its path, or at `<page>/feed/`) is used instead of the page. A site-wide feed is used only for a blog page or the site root, because a changelog page often advertises the site's blog feed. Pages with no readable text (JavaScript-only) and pages robots.txt disallows are refused with a message. A job board is accepted as a Greenhouse or Lever board URL, or as a careers page that links to one; the board is checked against its API before it is saved.
 
@@ -490,9 +493,11 @@ email:
 | Pipeline | Resume, idempotency, cancel, budget stop (including pricing extraction), run lock across two processes, stale lock takeover | Temp SQLite DB, fake adapters, kill mid-stage then re-run |
 | UI | Pages load and call the right services | Streamlit `AppTest` |
 
-**Evals (`radar eval`).** About 80 labelled changes for v1.0, growing to about 200, across types plus cosmetic, removal and cross-source duplicate cases (used to tune the cluster thresholds). Metrics: classification accuracy and per-type F1, cosmetic filter precision, cluster precision and recall, relevance top-5 agreement, summary groundedness (100%). Results to `evals/results.md` and the README; run manually.
+**Evals (`radar eval`).** 86 labelled cases for v1.0 (20 detection, 40 classification, 16 clustering candidates in 9 stories, 10 relevance events against one profile), growing to about 200; fictional companies only. Detection runs the normalize, diff and cosmetic-filter code directly; classification, clustering and relevance run the real stage on a temporary database through `pipeline.start_run`, so prompts, schemas, the evidence check and thresholds are measured as shipped. Metrics: detection accuracy, cosmetic filter precision and recall of real changes; classification accuracy (noise as a type), per-type and macro F1, evidence side, groundedness (kept events whose quote is word for word in the source text); cluster pairwise precision and recall; relevance top-5 agreement. Without an OpenAI key only detection runs. Results to `evals/results.md` and the README; run manually (`--only <section>` for one). Cases used to change a rule or prompt are recorded as such in `evals/README.md`.
 
-**CI (GitHub Actions).** On push and PR: `uv sync`, `ruff`, `mypy --strict` on `src/`, `pytest` (no live tests), `pip-audit`, Docker build.
+**Demo (`radar demo`).** Builds a synthetic dataset (4 fictional competitors on `.example` domains, sources in every status, 12 scored events with sources, feedback and emails, 4 runs) into `data-demo/`, which carries a `.radar-demo` marker: a rebuild empties only a marked folder, and any other non-empty folder is refused. The UI is then started with `RADAR_DATA_DIR` pointing at it, so real data is never touched and no key is needed.
+
+**CI (GitHub Actions, `.github/workflows/ci.yml`).** On push and PR: `uv sync --locked`, `ruff check` and `ruff format --check`, `mypy --strict` on `src/`, `pytest` (no network, no keys), `pip-audit`, and a Docker build in a second job.
 
 **Running it**
 

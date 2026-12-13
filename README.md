@@ -5,23 +5,93 @@ change, a partnership, a campaign, a hiring push or a new market. Radar watches 
 sources you approve, detects real changes, groups duplicates into one event, scores each
 event against your own product, and emails a short brief with the evidence.
 
-> Status: early development, build steps 1 to 8 of 9: skeleton, database, `radar doctor`;
-> competitors, sources, fetching with baseline, run lock, Competitors page; change detection
-> with the cosmetic filter; OpenAI classification with the evidence check and budget guard;
-> email digests over SMTP with double opt-in, an owner and unsubscribe links; merging
-> duplicates into events (entities and embeddings), relevance scoring against your profile,
-> instant alerts with a daily cap, feedback and mute links, and the Events, Alerts and
-> Profile pages; source discovery with an approval step, pricing tables compared plan by
-> plan, Greenhouse and Lever job boards, and Google News; the scheduler and `radar serve`,
-> the Runs page, the Resend transport, the monthly budget warning, retention and Docker.
-> See [PRD.md](PRD.md), [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+Radar is self-hosted and open source: one Python process, one SQLite file, your own OpenAI
+key, and a monthly spending cap you set.
 
-## Quick start
+## Try the demo
+
+No keys or setup needed. This builds a synthetic dataset (fictional competitors on
+`.example` domains) in `data-demo/` and opens the web UI on it:
+
+```sh
+uv sync
+uv run radar demo                # http://localhost:8501
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+  SCH["Scheduler<br/>every 5 minutes"] --> R
+  UI["Web UI<br/>Events, Competitors, Alerts, Profile, Runs"] --> R
+  R["Pipeline runner<br/>resume, run lock, budget guard"] --> P
+  subgraph P [Pipeline]
+    direction LR
+    S0[Discover] -.on request.-> S1
+    S1[Fetch] --> S2[Detect] --> S3[Classify] --> S4[Cluster] --> S5[Score] --> S6[Notify]
+  end
+  P --> DB[(SQLite)]
+  S1 -.-> W[Competitor sites, RSS,<br/>Greenhouse, Lever, Google News]
+  S3 & S4 & S5 -.-> O[OpenAI API]
+  S6 -.-> E[SMTP or Resend]
+  LNK["Link service<br/>confirm, feedback, mute, unsubscribe"] --> DB
+```
+
+1. **Discover.** Code collects candidate pages from the homepage, sitemap and the usual
+   paths (changelog, blog, pricing, newsroom, careers), and checks which feeds and job
+   boards work. An agent with read-only tools then picks the sources worth watching and
+   gives a reason for each. Code checks every pick: it must be on the competitor's domain,
+   answer, be allowed by robots.txt and, if it is a feed, parse. Nothing is fetched until
+   you approve it.
+2. **Fetch** approved sources on a schedule (every 6 hours for high-priority competitors,
+   daily for the rest), politely: robots.txt, rate limits per host, conditional GET. The
+   first fetch is a baseline, so you are not flooded with old news.
+3. **Detect** real changes. Dates, counters, cookie banners and reordering are ignored, and
+   small edits count only when they change a number, add a name, or add or remove a whole
+   sentence. Pricing pages become plan tables (the model reads them; code compares them),
+   so a reworded page is not a change but a new price is.
+4. **Classify** each change into a type (feature, pricing, partnership, campaign,
+   expansion, funding, hiring, other or noise) with structured outputs. The model must
+   quote its evidence, and code drops any change whose quote is not in the fetched text
+   word for word.
+5. **Cluster** duplicates into one event (the same launch in the changelog, the blog and
+   the press), using shared names and embeddings, one competitor at a time.
+6. **Score** each event 0 to 100 against your product profile and event-type weights, with
+   a one-line "why it matters" grounded in the profile. Mutes stop a competitor's event
+   type for you; 👍 and 👎 feedback is kept on each event.
+7. **Notify:** instant alerts for high scores (with a daily cap), and daily or weekly
+   digests for the rest. Every email shows its sources, and has feedback, mute and one-click
+   unsubscribe links.
+
+Every OpenAI call is logged with its tokens and cost. Runs stop calling the model at
+`limits.max_usd_per_run` and `limits.max_usd_per_month`, and the deterministic work goes
+on. See [ARCHITECTURE.md](ARCHITECTURE.md) for the details, [DESIGN.md](DESIGN.md) for the
+screens and emails, and [PRD.md](PRD.md) for the product requirements.
+
+## Evals
+
+`radar eval` runs 86 labelled cases (fictional companies, in [evals/cases/](evals/cases))
+through the real code. The classify, cluster and relevance cases call OpenAI. Full results
+are in [evals/results.md](evals/results.md).
+
+| Section | Cases | Metric | Result |
+| --- | --- | --- | --- |
+| Change detection | 20 | Accuracy / cosmetic filter precision / real changes kept | 100% / 100% / 100% |
+| Classification | 40 | Type accuracy, macro F1, evidence quoted word for word | run `radar eval` |
+| Clustering | 16 | Pairwise precision and recall | run `radar eval` |
+| Relevance | 10 | Top-5 agreement with a human ranking | run `radar eval` |
+
+The detection numbers come from cases that were also used to fix the filter: the first run
+found 4 real changes it treated as cosmetic (a removed free tier, a removed feature, a new
+partner name, a new region). They show the rules work on these cases, not how they do on
+unseen pages.
+
+## Set up
 
 ```sh
 uv sync
 cp config.example.yaml config.yaml          # then edit email.from, sender, models
-cp .env.example .env                        # then fill OPENAI_API_KEY and LINK_SECRET
+cp .env.example .env                        # then fill OPENAI_API_KEY
 echo "LINK_SECRET=$(openssl rand -hex 32)" >> .env
 uv run radar init                           # creates data/, the database and data/profile.md
 uv run radar doctor                         # checks your setup
@@ -29,68 +99,66 @@ uv run radar doctor                         # checks your setup
 uv run radar competitor add Acme acme.io --priority high
 uv run radar discover 1                     # proposes sources; nothing is watched yet
 uv run radar source approve 3 4 5           # approve the ones Radar should watch
-uv run radar source add 1 https://acme.io/changelog --type changelog
 uv run radar recipient add you@company.com  # sends a confirmation link
 
 uv run radar serve                          # scheduler + link service + web UI at http://localhost:8501
 ```
 
-`radar serve` runs everything until you stop it: the scheduler, the link service
-(`email.public_base_url`, port 8600) and the web UI. Every `schedule.tick_minutes` the
-scheduler starts a run when sources are due (every `schedule.high_priority_hours` for
-high-priority competitors, `schedule.default_hours` for the rest) or a digest is due, and
-once a day it deletes snapshots and events older than `retention`. The parts also run on
-their own: `radar run` (one run now), `radar ui`, `radar links`, `radar purge`, and
-`radar runs` lists recent runs and this month's cost. To run Radar in Docker, or with
-email links over HTTPS, see [docs/deploy.md](docs/deploy.md).
+Edit `data/profile.md` (or the Profile page) to describe your product: scoring depends on
+it. To run Radar in Docker, or to make email links work from any device over HTTPS, see
+[docs/deploy.md](docs/deploy.md).
 
-Email needs `email.from` in `config.yaml`, `LINK_SECRET` in `.env`, and either SMTP
-(`email.smtp`, plus `SMTP_PASSWORD` if your server needs a login) or Resend
-(`email.transport: resend` and `RESEND_API_KEY`). Confirm and unsubscribe links point at
-`email.public_base_url`, served by `radar links`; on localhost they only work on the same
-machine. Each run ends by sending instant alerts (events scoring at least the recipient's
-threshold, up to the daily cap, 3 per email) and then due digests.
+**Models.** Set `models.small` (classification, scoring, pricing tables) and its price in
+`config.yaml`; `models.balanced` (discovery, email summaries) and `models.embedding`
+(duplicate merging) are optional. Check OpenAI's models and pricing pages for current
+model IDs and prices. Without a key, Radar still fetches and detects changes, and skips
+the model steps with a note; the changes are processed once a key is added.
 
-Classification needs `OPENAI_API_KEY` in `.env`, `models.small` and its price in
-`config.yaml`. Without them, runs still fetch and detect changes and skip classification
-with a note; the changes are classified on the first run after you add them. Runs stop
-OpenAI calls at `limits.max_usd_per_run` and `limits.max_usd_per_month`. When the monthly budget is
-spent, the owner (the first confirmed recipient) gets one warning email that month.
+**Email.** Set `email.from` and either SMTP (`email.smtp`, plus `SMTP_PASSWORD` if your
+server needs a login) or Resend (`email.transport: resend` and `RESEND_API_KEY`). Add SPF,
+DKIM and DMARC records for the sending domain; `radar doctor` checks them. Recipients
+confirm their address before getting anything (double opt-in). The first confirmed
+recipient is the owner, who also gets system emails such as the monthly budget warning.
 
-Merging duplicates uses shared names (features, partners, plans) and, when
-`models.embedding` is set, embeddings of each event's title and summary. Scoring compares
-each event to `data/profile.md` (edit it on the Profile page, along with the weight of each
-event type); every save is a new version, and the last 30 days of events are rescored on
-the next run. Instant alert emails use `models.balanced` for their short summaries, or
-`models.small` when it is not set.
+**Sources.** Discovery proposes sources; you can also add a URL yourself (a feed, a page,
+or a Greenhouse or Lever board). Job boards report roles opened and closed, with notes on a
+hiring spike or a first role in a new country. Google News results are kept only when they
+name the competitor or its domain.
 
-Discovery reads the competitor's homepage, sitemap and common paths (changelog, blog,
-pricing, newsroom, careers), checks feeds and job boards, and asks `models.balanced` (or
-`models.small`) to pick the sources worth watching, with a reason for each. Every proposal
-must be on the competitor's domain, answer, be allowed by robots.txt and, for feeds, parse.
-Greenhouse and Lever boards and a Google News search for the company name are always
-proposed. Without a model, discovery proposes what it found at the usual paths. Nothing is
-watched until you approve it; rejected sources are not proposed again. The UI starts
-discovery when you add a competitor, and again with Find more sources.
+## Commands
 
-Pricing pages: the small model turns each new snapshot into a table of plans, and Radar
-compares the tables itself, so a reworded page is not a change but a new price, plan or
-limit is. Without a model, pricing pages are compared as text. Job boards: the first fetch
-is the baseline; after that each run reports the roles opened and closed, with notes on a
-hiring spike or a first role in a new country. Google News items are kept only when they
-name the competitor or its domain (`news` in `config.yaml` sets the language, country and
-days).
+| Command | What it does |
+| --- | --- |
+| `radar serve` | Scheduler, link service (8600) and web UI (8501), until stopped |
+| `radar demo` | Synthetic data in `data-demo/` and the UI on it |
+| `radar run` | One run now (only due sources; `--all` for every source) |
+| `radar runs` | Recent runs, this month's cost and emails |
+| `radar discover <ids>` | Propose sources for competitors |
+| `radar competitor`, `source`, `recipient` | Manage what Radar watches and who it emails |
+| `radar stage <name>` | Run one stage over everything pending for it |
+| `radar eval` | Run the evals and write `evals/results.md` |
+| `radar purge` | Apply retention now (the scheduler does it daily) |
+| `radar doctor` | Check the setup: keys, models, email, DNS, sources |
+| `radar ui`, `radar links` | The web UI or the link service on its own |
+
+## Responsible use
+
+Radar reads public company pages only, respects robots.txt, keeps request rates low, never
+logs in or gets around blocks, and stores no personal data beyond recipients' email
+addresses. It is for watching companies, not people: see
+[ACCEPTABLE_USE.md](ACCEPTABLE_USE.md) and [PRIVACY.md](PRIVACY.md).
 
 ## Development
 
 ```sh
-uv run pytest
+uv run pytest                                   # no network, no keys
 uv run ruff check . && uv run ruff format --check .
 uv run mypy src
-# after changing src/radar/db/models.py:
-uv run alembic revision --autogenerate -m "describe the change"
+uv run alembic revision --autogenerate -m "..."  # after changing src/radar/db/models.py
 ```
+
+CI runs the same checks, `pip-audit` and a Docker build on every push.
 
 ## Licence
 
-MIT
+MIT: see [LICENSE](LICENSE).

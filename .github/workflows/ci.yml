@@ -17,3 +17,9 @@ jobs:
       - run: uv run pytest
       - name: pip-audit
         run: uv export --no-dev --no-hashes --format requirements-txt > requirements.txt && uvx pip-audit -r requirements.txt
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t radar:ci .

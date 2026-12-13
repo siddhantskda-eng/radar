@@ -1,0 +1,72 @@
+# Relevance: score a set of events against one product profile. `top5` is the human
+# ranking's top five (as ids); the metric is how many of them the scores put in the top 5.
+profile: |
+  # About my product
+  Ledgerly is invoicing and subscription billing software for B2B SaaS companies with
+  10 to 500 employees, sold in the United States and the European Union.
+
+  ## What matters most
+  - Subscription billing, usage-based pricing, dunning and revenue recognition.
+  - Payment integrations: Stripe, Adyen, GoCardless.
+  - Pricing and packaging changes by billing competitors.
+  - Expansion into the EU and UK.
+
+  ## Ignore
+  - Payroll and HR features.
+  - Consumer and retail products.
+competitors:
+  Northwind Billing: northwind.example
+  Brightly: brightly.example
+  Corewise: corewise.example
+top5: [rel-01, rel-02, rel-03, rel-04, rel-05]
+events:
+- id: rel-01
+  competitor: Northwind Billing
+  type: feature
+  title: Launched usage-based billing with metered pricing
+  summary: Customers can now bill on metered usage, with tiered and volume pricing and automatic invoices at the end of each period.
+- id: rel-02
+  competitor: Northwind Billing
+  type: pricing
+  title: Raised Pro plan to $39 a month
+  summary: The Pro plan now costs $39 per month instead of $29, still for up to 10 users.
+- id: rel-03
+  competitor: Corewise
+  type: feature
+  title: Launched Stripe Connect integration
+  summary: Stripe Connect integration syncs payouts and payment status to invoices automatically on all paid plans.
+- id: rel-04
+  competitor: Brightly
+  type: expansion
+  title: Launched EU data residency in Frankfurt
+  summary: New workspaces can store data in Frankfurt, and invoices can be issued in EUR with EU VAT handling.
+- id: rel-05
+  competitor: Corewise
+  type: feature
+  title: Added smart dunning with automatic payment retries
+  summary: Failed card payments are retried on an optimised schedule with branded reminder emails.
+- id: rel-06
+  competitor: Brightly
+  type: campaign
+  title: Announced Brightly Summit 2026 in Lisbon
+  summary: A two-day conference on revenue operations in Lisbon on 14 May.
+- id: rel-07
+  competitor: Corewise
+  type: feature
+  title: Launched payroll for contractors
+  summary: Corewise can now pay contractors in 20 countries and generate payslips.
+- id: rel-08
+  competitor: Northwind Billing
+  type: hiring
+  title: Opened 3 roles in the Berlin office
+  summary: Three sales roles were posted for the Berlin office.
+- id: rel-09
+  competitor: Brightly
+  type: feature
+  title: Released a point-of-sale app for retail stores
+  summary: A new iPad app lets retail shops take in-person card payments.
+- id: rel-10
+  competitor: Corewise
+  type: other
+  title: Completed SOC 2 Type II audit
+  summary: Corewise completed its SOC 2 Type II audit; the report is available on request.

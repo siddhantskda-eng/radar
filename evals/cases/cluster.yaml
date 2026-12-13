@@ -1,0 +1,149 @@
+# Clustering: candidate events (as classify leaves them) in the order they were found.
+# Candidates with the same story are one real-world event and should merge; different
+# stories should stay apart. Near-misses (same competitor, similar wording) test precision.
+competitors:
+  Northwind Billing: northwind.example
+  Brightly: brightly.example
+
+candidates:
+# Story A: one launch seen in the changelog, the blog and the press.
+- id: clu-01
+  competitor: Northwind Billing
+  story: stripe-connect
+  source: changelog
+  type: feature
+  title: Launched Stripe Connect integration
+  summary: Stripe Connect integration is available on all paid plans and syncs payouts automatically.
+  entities: {features: [Stripe Connect integration], partners: [Stripe]}
+- id: clu-02
+  competitor: Northwind Billing
+  story: stripe-connect
+  source: blog
+  type: campaign
+  title: Announced Stripe Connect support for marketplaces
+  summary: A blog post explains how marketplaces can pay out sellers through the new Stripe Connect support.
+  entities: {features: [Stripe Connect], partners: [Stripe]}
+- id: clu-03
+  competitor: Northwind Billing
+  story: stripe-connect
+  source: news
+  type: partnership
+  title: Partnered with Stripe on marketplace payouts
+  summary: Press coverage says Northwind Billing now pays out marketplace sellers through Stripe Connect.
+  entities: {partners: [Stripe]}
+
+# Story B: a price rise on the pricing page and an email-style blog note.
+- id: clu-04
+  competitor: Northwind Billing
+  story: pro-price
+  source: pricing
+  type: pricing
+  title: Raised Pro plan to $39 a month
+  summary: The Pro plan now costs $39 per month instead of $29, still for up to 10 users.
+  entities: {plans: [Pro], prices: [$39 per month, $29 per month]}
+- id: clu-05
+  competitor: Northwind Billing
+  story: pro-price
+  source: blog
+  type: pricing
+  title: Announced new Pro pricing from May
+  summary: From May the Pro plan is $39 a month; existing customers keep their price for a year.
+  entities: {plans: [Pro], prices: [$39 a month]}
+
+# Near-miss for B: a different plan changes in the same month.
+- id: clu-06
+  competitor: Northwind Billing
+  story: team-limit
+  source: pricing
+  type: pricing
+  title: Raised Team plan user limit to 50
+  summary: The Team plan now includes up to 50 users instead of 20, at the same $99 per month.
+  entities: {plans: [Team], prices: [$99 per month]}
+
+# Story C: a feature in the changelog, unrelated to A despite also being an integration.
+- id: clu-07
+  competitor: Northwind Billing
+  story: hubspot-sync
+  source: changelog
+  type: feature
+  title: Launched two-way HubSpot contact sync
+  summary: Contacts now sync both ways between Northwind Billing and HubSpot every 15 minutes.
+  entities: {features: [HubSpot sync], partners: [HubSpot]}
+
+# Story D: Brightly's funding round in its newsroom and in two news results.
+- id: clu-08
+  competitor: Brightly
+  story: series-b
+  source: newsroom
+  type: funding
+  title: Raised $40M Series B led by Lantern Ventures
+  summary: Brightly raised $40 million in a Series B led by Lantern Ventures to grow engineering and expand in Europe.
+  entities: {partners: [Lantern Ventures], prices: [$40 million]}
+- id: clu-09
+  competitor: Brightly
+  story: series-b
+  source: news
+  type: funding
+  title: Secured $40 million in Series B funding
+  summary: Brightly secured $40 million in Series B funding from Lantern Ventures and other investors.
+  entities: {partners: [Lantern Ventures]}
+- id: clu-10
+  competitor: Brightly
+  story: series-b
+  source: news
+  type: funding
+  title: Closed Series B round to fund European growth
+  summary: The revenue analytics company closed a $40M Series B and plans to hire in Berlin and Paris.
+  entities: {regions: [Berlin, Paris]}
+
+# Story E: the Forecasts launch on the blog and the changelog.
+- id: clu-11
+  competitor: Brightly
+  story: forecasts
+  source: blog
+  type: feature
+  title: Launched Forecasts revenue prediction module
+  summary: Forecasts predicts next quarter's recurring revenue from pipeline and churn history; included in Growth and Scale.
+  entities: {features: [Forecasts], plans: [Growth, Scale]}
+- id: clu-12
+  competitor: Brightly
+  story: forecasts
+  source: changelog
+  type: feature
+  title: Released Forecasts to Growth and Scale workspaces
+  summary: Forecasts is rolling out to all Growth and Scale workspaces this week.
+  entities: {features: [Forecasts], plans: [Growth, Scale]}
+
+# Near-misses for D and E.
+- id: clu-13
+  competitor: Brightly
+  story: singapore
+  source: newsroom
+  type: expansion
+  title: Opened first office in Singapore
+  summary: Brightly opened an office in Singapore for customers across Southeast Asia, with billing in SGD.
+  entities: {regions: [Singapore, Southeast Asia]}
+- id: clu-14
+  competitor: Brightly
+  story: summit
+  source: blog
+  type: campaign
+  title: Announced Brightly Summit 2026 in Lisbon
+  summary: Brightly Summit takes place in Lisbon on 14 May with talks on revenue operations.
+  entities: {regions: [Lisbon]}
+- id: clu-15
+  competitor: Brightly
+  story: forecasts-webinar
+  source: blog
+  type: campaign
+  title: Scheduled webinar on revenue forecasting best practices
+  summary: A webinar on 22 April covers forecasting best practices for finance teams; it does not announce a product.
+  entities: {}
+- id: clu-16
+  competitor: Brightly
+  story: tessera
+  source: newsroom
+  type: partnership
+  title: Partnered with Tessera Bank on embedded reporting
+  summary: Tessera Bank business customers get Brightly revenue reporting in online banking from June.
+  entities: {partners: [Tessera Bank]}

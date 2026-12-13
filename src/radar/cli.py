@@ -1,7 +1,7 @@
 """Command line: `radar <command>`.
 
-Available: init, doctor, serve, run, runs, stage, discover, purge, ui, links, competitor,
-source, recipient, version. `eval` and `demo` arrive with step 9.
+Commands: init, doctor, serve, run, runs, stage, discover, purge, eval, demo, ui, links,
+competitor, source, recipient, version.
 """
 
 from __future__ import annotations
@@ -341,6 +341,77 @@ def serve(
             except subprocess.TimeoutExpired:
                 p.kill()
     raise typer.Exit(code)
+
+
+@app.command(name="eval")
+def eval_(
+    cases: Annotated[Path, typer.Option(help="Folder with the labelled cases.")] = Path(
+        "evals/cases"
+    ),
+    out: Annotated[Path, typer.Option(help="Where to write the results.")] = Path(
+        "evals/results.md"
+    ),
+    only: Annotated[
+        list[str] | None,
+        typer.Option("--only", help="Run only this section: detect, classify, cluster, relevance."),
+    ] = None,
+) -> None:
+    """Run the evals on the labelled cases and write a results table. Classify, cluster
+    and relevance call OpenAI (they cost a little; see the cost line in the results)."""
+    from radar import evals
+    from radar.llm.client import default_llm
+
+    settings = _load_settings()
+    sections = only or list(evals.SECTIONS)
+    unknown = sorted(set(sections) - set(evals.SECTIONS))
+    if unknown:
+        raise _fail(f"Unknown section {', '.join(unknown)}; sections: {', '.join(evals.SECTIONS)}")
+    if not cases.is_dir():
+        raise _fail(f"No cases folder at {cases} (run from the repository root, or pass --cases)")
+    ready = Secrets().openai_api_key is not None and bool(settings.models.small)
+    report = evals.run_evals(
+        cases, settings, llm_factory=default_llm if ready else None, only=sections,
+        progress=lambda name: typer.echo(f"Running {name}..."),
+    )  # fmt: skip
+    text = evals.to_markdown(report, date=f"{utcnow():%Y-%m-%d}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    typer.echo("")
+    for section in report.sections:
+        if section.skipped:
+            typer.echo(f"{section.name:<10} skipped: {section.skipped}")
+        for metric, value in section.metrics:
+            typer.echo(f"{section.name:<10} {metric}: {value}")
+    typer.echo(f"\nOpenAI cost: ${report.cost_usd:.4f}. Results in {out}")
+
+
+@app.command()
+def demo(
+    directory: Annotated[
+        Path, typer.Option("--dir", help="Folder for the demo data (rebuilt on each run).")
+    ] = Path("data-demo"),
+    port: Annotated[int, typer.Option(help="Port for the web UI.")] = 8501,
+    no_ui: Annotated[bool, typer.Option("--no-ui", help="Only build the data.")] = False,
+) -> None:
+    """Try Radar without keys: build a synthetic dataset (fictional competitors, events,
+    runs) in its own folder and open the web UI on it. Your real data is not touched."""
+    from radar import demo as demo_data
+
+    settings = _load_settings()
+    try:
+        engine = demo_data.build(directory, settings, utcnow())
+    except demo_data.DemoError as exc:
+        raise _fail(str(exc)) from exc
+    engine.dispose()
+    typer.echo(
+        f"Demo data in {directory}/: {len(demo_data.COMPETITORS)} fictional competitors, "
+        f"{len(demo_data.SOURCES)} sources, {len(demo_data.EVENTS)} events."
+    )
+    if no_ui:
+        typer.echo(f"Open it with: RADAR_DATA_DIR={directory} radar ui")
+        return
+    env = {**os.environ, "RADAR_DATA_DIR": str(directory.resolve())}
+    raise typer.Exit(subprocess.call(_ui_args(port, "localhost"), env=env))
 
 
 @app.command()

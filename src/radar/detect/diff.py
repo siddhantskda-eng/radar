@@ -5,8 +5,13 @@ A change survives only if it is meaningful:
 - an edited block counts only the characters that actually changed, so a typo fix in a
   long paragraph is small, not the whole paragraph;
 - the total must reach `detect.min_chars` meaningful characters (letters and digits,
-  volatile tokens excluded), unless a number changed in an edited block, because
-  "$29" -> "$39" or "10 seats" -> "25 seats" is short and important.
+  volatile tokens excluded), unless the diff is short but important:
+  - a number changed in an edited block, or a whole block with a number was added or
+    removed ("$29" -> "$39", "10 seats" -> "25 seats", a removed "Free: $0" plan line);
+  - a whole block of at least MIN_BLOCK_CHARS was added or removed (a sentence, not a
+    navigation label);
+  - an edit added a new name: a capitalized word that is not the first word of a
+    sentence ("partners: Atlas, Meridian" -> "partners: Atlas, Meridian, Quayside").
 """
 
 from __future__ import annotations
@@ -20,7 +25,10 @@ from enum import StrEnum
 from radar.detect.normalize import Block, meaningful_chars
 
 PAIR_SIMILARITY = 0.6  # an old and a new block this similar are one edited block
+MIN_BLOCK_CHARS = 20  # a whole block added or removed this long is never cosmetic
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_WORD = re.compile(r"[^\W\d_][\w'&.-]*")
+_SENTENCE_END = re.compile(r"[.!?:]$")
 
 
 class Outcome(StrEnum):
@@ -50,7 +58,23 @@ class BlockDiff:
 
     @property
     def numbers_changed(self) -> bool:
+        if any(_NUMBER.search(b.key) for b in (*self.added, *self.removed)):
+            return True
         return any(_NUMBER.findall(e.old.key) != _NUMBER.findall(e.new.key) for e in self.edited)
+
+    @property
+    def whole_block(self) -> bool:
+        """A whole sentence-sized block was added or removed."""
+        return any(b.meaningful_chars >= MIN_BLOCK_CHARS for b in (*self.added, *self.removed))
+
+    @property
+    def new_names(self) -> set[str]:
+        """Capitalized words an edit added, other than at the start of a sentence."""
+        names: set[str] = set()
+        for e in self.edited:
+            before = {w.casefold() for w in _WORD.findall(e.old.text)}
+            names |= {n for n in _names(e.new.text) if n.casefold() not in before}
+        return names
 
     @property
     def added_text(self) -> str:
@@ -103,7 +127,7 @@ def detect(before: list[Block], after: list[Block], *, min_chars: int) -> Detect
     diff = diff_blocks(before, after)
     if diff.empty:
         return Detection(Outcome.REORDERED, diff)
-    if diff.size < min_chars and not diff.numbers_changed:
+    if diff.size < min_chars and not (diff.numbers_changed or diff.whole_block or diff.new_names):
         return Detection(Outcome.COSMETIC, diff)
     return Detection(Outcome.CHANGED, diff)
 
@@ -155,3 +179,16 @@ def _edit_size(edit: Edit) -> int:
                 meaningful_chars(edit.old.key[i1:i2]), meaningful_chars(edit.new.key[j1:j2])
             )
     return size
+
+
+def _names(text: str) -> list[str]:
+    """Capitalized words not at the start of the text or of a sentence."""
+    names = []
+    previous = ""
+    for i, match in enumerate(_WORD.finditer(text)):
+        word = match.group()
+        start_of_sentence = i == 0 or bool(_SENTENCE_END.search(previous))
+        if word[0].isupper() and not start_of_sentence:
+            names.append(word.rstrip(".:"))
+        previous = text[: match.end()].rstrip()
+    return names

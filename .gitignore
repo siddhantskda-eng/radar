@@ -12,3 +12,4 @@ config.yaml
 
 # Runtime data: database, profile, snapshots, logs
 data/
+data-demo/

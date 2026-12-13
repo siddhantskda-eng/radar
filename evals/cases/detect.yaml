@@ -1,0 +1,201 @@
+# Change detection: is the difference between two page texts a real change?
+# expected: change (someone watching the competitor would want to know) or cosmetic.
+# Fictional companies on .example domains; no real data.
+- id: detect-01-copyright-year
+  expected: cosmetic
+  before: |
+    Northwind Billing
+    Invoicing for subscription businesses.
+    Automatic dunning, tax and revenue reports in one place.
+    © 2025 Northwind Billing Inc. All rights reserved.
+  after: |
+    Northwind Billing
+    Invoicing for subscription businesses.
+    Automatic dunning, tax and revenue reports in one place.
+    © 2026 Northwind Billing Inc. All rights reserved.
+
+- id: detect-02-updated-timestamp
+  expected: cosmetic
+  before: |
+    Release notes
+    Last updated: 3 March 2026
+    Webhooks now retry failed deliveries five times with exponential backoff.
+  after: |
+    Release notes
+    Last updated: 9 March 2026
+    Webhooks now retry failed deliveries five times with exponential backoff.
+
+- id: detect-03-relative-time
+  expected: cosmetic
+  before: |
+    Brightly blog
+    Posted 3 hours ago
+    How we rebuilt our reporting engine for speed and accuracy at scale.
+  after: |
+    Brightly blog
+    Posted 2 days ago
+    How we rebuilt our reporting engine for speed and accuracy at scale.
+
+- id: detect-04-social-proof-counter
+  expected: cosmetic
+  before: |
+    The billing platform for growing teams.
+    Trusted by 10,000+ customers worldwide.
+    Start your free trial today.
+  after: |
+    The billing platform for growing teams.
+    Trusted by 12,500+ customers worldwide.
+    Start your free trial today.
+
+- id: detect-05-reordered-sections
+  expected: cosmetic
+  before: |
+    Integrations
+    Connect Corewise to Slack and get alerts where your team works.
+    Sync contacts both ways with the HubSpot integration.
+    Export reports to Google Sheets on a schedule.
+  after: |
+    Integrations
+    Export reports to Google Sheets on a schedule.
+    Connect Corewise to Slack and get alerts where your team works.
+    Sync contacts both ways with the HubSpot integration.
+
+- id: detect-06-whitespace-and-case
+  expected: cosmetic
+  before: |
+    Pricing
+    Pro plan: everything in Starter, plus custom domains.
+  after: |
+    PRICING
+    Pro plan:   everything in Starter,  plus custom domains.
+
+- id: detect-07-typo-fix
+  expected: cosmetic
+  before: |
+    Security
+    You will recieve an email when a new device signs in to your account.
+  after: |
+    Security
+    You will receive an email when a new device signs in to your account.
+
+- id: detect-08-cookie-banner
+  expected: cosmetic
+  before: |
+    Docs home
+    Read the API reference and quick-start guides.
+  after: |
+    We use cookies to improve your experience. Accept all cookies or manage preferences.
+    Docs home
+    Read the API reference and quick-start guides.
+
+- id: detect-09-reading-time
+  expected: cosmetic
+  before: |
+    Customer story: how Harbor Logistics cut billing errors
+    6 min read
+    Harbor Logistics moved 4,000 invoices a month to automated billing.
+  after: |
+    Customer story: how Harbor Logistics cut billing errors
+    7 min read
+    Harbor Logistics moved 4,000 invoices a month to automated billing.
+
+- id: detect-10-nav-link-label
+  expected: cosmetic
+  before: |
+    Product
+    Solutions
+    Resources
+    Sign in
+  after: |
+    Product
+    Solutions
+    Learn
+    Sign in
+
+- id: detect-11-price-raised
+  expected: change
+  before: |
+    Starter: $9 per month. Up to 3 users.
+    Pro: $29 per month. Up to 10 users.
+  after: |
+    Starter: $9 per month. Up to 3 users.
+    Pro: $39 per month. Up to 10 users.
+
+- id: detect-12-plan-limit-changed
+  expected: change
+  before: |
+    Team: $99 per month. Up to 20 users and 5,000 invoices per month.
+  after: |
+    Team: $99 per month. Up to 50 users and 5,000 invoices per month.
+
+- id: detect-13-new-changelog-entry
+  expected: change
+  before: |
+    Changelog
+    March: Bulk edit for customer records.
+  after: |
+    Changelog
+    April: Stripe Connect integration is now available on all paid plans. Connect your Stripe account in Settings, then Integrations.
+    March: Bulk edit for customer records.
+
+- id: detect-14-free-tier-removed
+  expected: change
+  before: |
+    Free: $0 forever. 1 user and 50 invoices per month.
+    Starter: $12 per month. Up to 3 users.
+  after: |
+    Starter: $12 per month. Up to 3 users.
+
+- id: detect-15-version-bump
+  expected: change
+  before: |
+    Download the desktop app
+    Current version: 2.3 for macOS and Windows.
+  after: |
+    Download the desktop app
+    Current version: 2.4 for macOS and Windows.
+
+- id: detect-16-new-partner-logo-text
+  expected: change
+  before: |
+    Partners
+    Certified implementation partners: Atlas Consulting, Meridian Group.
+  after: |
+    Partners
+    Certified implementation partners: Atlas Consulting, Meridian Group, Quayside Digital.
+
+- id: detect-17-new-region
+  expected: change
+  before: |
+    Data residency
+    Store your data in the United States or the European Union.
+  after: |
+    Data residency
+    Store your data in the United States, the European Union or Australia.
+
+- id: detect-18-feature-removed
+  expected: change
+  before: |
+    Features
+    Built-in time tracking for every project.
+    Client portal with branded invoices and payment links.
+  after: |
+    Features
+    Client portal with branded invoices and payment links.
+
+- id: detect-19-new-paragraph-campaign
+  expected: change
+  before: |
+    Events
+    Join our monthly product office hours.
+  after: |
+    Events
+    Brightly Summit 2026 comes to Lisbon on 14 May: two days of talks on revenue operations, with early-bird tickets until 1 April.
+    Join our monthly product office hours.
+
+- id: detect-20-trial-length
+  expected: change
+  before: |
+    Try Corewise free for 14 days. No credit card required.
+  after: |
+    Try Corewise free for 30 days. No credit card required.
