@@ -32,6 +32,7 @@ from radar.db.models import Run, RunStage, StageItem
 from radar.db.types import utcnow
 from radar.enums import ItemStatus, RunStatus
 from radar.llm.client import LLM, BudgetExceeded, LLMFactory, default_llm
+from radar.mail.mailer import MailerFactory, default_mailer, mailer_problem
 from radar.pipeline import lock
 from radar.settings import Settings
 from radar.sources.web.fetcher import Fetcher
@@ -72,6 +73,7 @@ class Runner:
         *,
         fetcher_factory: FetcherFactory = default_fetcher,
         llm_factory: LLMFactory = default_llm,
+        mailer_factory: MailerFactory = default_mailer,
         retry_backoff: float = 1.0,
         now: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -80,6 +82,7 @@ class Runner:
         self.stages = list(stages)
         self.fetcher_factory = fetcher_factory
         self.llm_factory = llm_factory
+        self.mailer_factory = mailer_factory
         self.retry_backoff = retry_backoff
         self.now = now
 
@@ -103,6 +106,9 @@ class Runner:
         any_failed = False
         budget_note: str | None = None
         llm = self._make_llm(run_id) if any(s.needs_llm for s in self.stages) else None
+        mailer = (
+            self.mailer_factory(self.settings) if any(s.needs_mailer for s in self.stages) else None
+        )
         try:
             async with self.fetcher_factory(self.settings) as fetcher:
                 with Session(self.engine) as session:
@@ -117,10 +123,15 @@ class Runner:
                     fetcher=fetcher,
                     now=self.now,
                     llm=llm,
+                    mailer=mailer,
                 )
                 for stage in self.stages:
                     if self._cancel_requested(run_id):
                         return RunStatus.CANCELLED
+                    if stage.needs_mailer and mailer is None:
+                        note = f"Skipped: email not set up ({mailer_problem(self.settings)})"
+                        self._skip_stage(run_id, stage.name, note)
+                        continue
                     if stage.needs_llm and llm is None:
                         self._skip_stage(run_id, stage.name, NO_LLM_NOTE)
                         continue

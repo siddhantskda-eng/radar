@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{ title }} - Radar</title>
+<style>
+  body { margin: 0; background: #F6F7F9; color: #111827;
+         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  main { max-width: 440px; margin: 12vh auto 0 auto; background: #FFFFFF; border: 1px solid #E2E5EA;
+         border-radius: 10px; padding: 28px 28px 24px 28px; }
+  .brand { color: #3A4FD6; font-weight: 700; font-size: 15px; margin-bottom: 14px; }
+  h1 { font-size: 20px; margin: 0 0 10px 0; line-height: 1.35; word-wrap: break-word; }
+  p { font-size: 15px; line-height: 1.5; color: #374151; margin: 0 0 14px 0; }
+  button { min-height: 44px; padding: 10px 22px; border: 0; border-radius: 6px; background: #3A4FD6;
+           color: #FFFFFF; font-size: 15px; font-weight: 600; cursor: pointer; }
+  button.secondary { background: #FFFFFF; color: #3A4FD6; border: 1px solid #3A4FD6; }
+  .muted { color: #6B7280; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">Radar</div>
+  <h1>{{ title }}</h1>
+  {% for line in lines %}<p>{{ line }}</p>{% endfor %}
+  {% if button %}
+  <form method="post" action="{{ action }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="do" value="{{ do }}">
+    <button type="submit" class="{{ 'secondary' if secondary else '' }}">{{ button }}</button>
+  </form>
+  {% endif %}
+  {% if note %}<p class="muted" style="margin-top:16px;">{{ note }}</p>{% endif %}
+</main>
+</body>
+</html>

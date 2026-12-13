@@ -1,0 +1,68 @@
+{{ subject }}
+{% if c.test %}
+
+This is a test digest. It does not change what you receive.
+{% endif %}
+{% if c.kind == 'first' %}
+
+Here's what your competitors published recently. From now on you'll get {{ c.frequency_label }} digests and instant alerts for new changes.
+{% endif %}
+
+{{ plural(c.changes, 'change') }} from {{ plural(c.competitors_changed, 'competitor') }} - {{ c.total }} worth your time
+{% if c.total == 0 and not c.already_sent %}
+
+No new updates worth your time this period.
+{% endif %}
+{% if c.top %}
+
+TOP UPDATES
+{% for e in c.top %}
+
+{{ e.competitor }} | {{ type_label[e.event_type] }} | {{ e.date_label }}
+{{ e.title }}
+{{ e.summary }}
+{% if e.reason %}Why it matters: {{ e.reason }}
+{% endif %}
+{% if e.evidence_removed %}Removed: {% endif %}"{{ e.evidence_quote }}"
+Source ({{ e.source_name }}): {{ e.url }}
+{% endfor %}
+{% endif %}
+{% if c.groups %}
+
+BY COMPETITOR
+{% for g in c.groups %}
+
+{{ g.name }} ({{ plural(g.events | length, 'update') }})
+{% for e in g.events %}
+- [{{ type_label[e.event_type] }}] {{ e.title }}{% if e.score is not none %} ({{ e.score }}){% endif %}
+
+  {{ e.url }}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{% if c.already_sent %}
+
+ALREADY SENT
+{% for e in c.already_sent %}
+- {{ e.competitor }}: {{ e.title }} {{ e.url }}
+{% endfor %}
+{% endif %}
+{% if c.quiet %}
+
+No changes: {{ c.quiet | join(', ') }}
+{% endif %}
+{% if c.broken_sources %}
+
+{{ plural(c.broken_sources | length, 'source') | upper }} STOPPED WORKING (you get this note as Radar's owner):
+{% for s in c.broken_sources %}
+- {{ s }}
+{% endfor %}
+{% endif %}
+
+--
+You get this because you added {{ c.footer.watched | join(', ') if c.footer.watched else 'competitors' }} to Radar.
+{% if c.footer.schedule_label %}Digest frequency: {{ c.footer.schedule_label }}. Change it on Radar's Alerts page.
+{% endif %}
+Unsubscribe: {{ c.footer.unsubscribe_url }}
+Sent by {{ c.footer.sender_name }}{% if c.footer.sender_contact %} - {{ c.footer.sender_contact }}{% endif %}{% if c.footer.postal_address %} - {{ c.footer.postal_address }}{% endif %}
+

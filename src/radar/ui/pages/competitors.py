@@ -9,6 +9,7 @@ from radar import pipeline
 from radar.db import repo
 from radar.db.models import Source
 from radar.enums import CompetitorStatus, Priority, RunTrigger, SourceLabel, SourceStatus
+from radar.labels import LABEL_NAMES
 from radar.sources.inspect import NOT_YET_LABELS
 from radar.ui import state
 from radar.ui.components.badges import (
@@ -18,7 +19,6 @@ from radar.ui.components.badges import (
     relative_time,
     short_date,
 )
-from radar.ui.components.labels import LABEL_NAMES
 
 SELECTED = "competitors.selected"
 ACTIVE_RUN = "competitors.active_run"

@@ -23,10 +23,21 @@ from radar import __version__, pipeline
 from radar.db import repo
 from radar.db.session import current_revision, make_engine, migrate, open_db
 from radar.doctor import Status, load_context, run_checks
-from radar.enums import CompetitorStatus, Priority, RunStatus, RunTrigger, SourceLabel, SourceStatus
+from radar.enums import (
+    CompetitorStatus,
+    Priority,
+    RecipientStatus,
+    RunStatus,
+    RunTrigger,
+    SourceLabel,
+    SourceStatus,
+)
 from radar.logs import configure_logging
+from radar.mail.mailer import MailerNotConfigured
+from radar.mail.transport import TransportError
 from radar.pipeline.registry import stage_named
 from radar.settings import CONFIG_PATH_ENV, Settings
+from radar.stages import notify
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -38,6 +49,8 @@ competitor_app = typer.Typer(no_args_is_help=True, help="Add, list, pause and re
 source_app = typer.Typer(no_args_is_help=True, help="Add, list, approve and remove sources.")
 app.add_typer(competitor_app, name="competitor")
 app.add_typer(source_app, name="source")
+recipient_app = typer.Typer(no_args_is_help=True, help="Add, list and remove email recipients.")
+app.add_typer(recipient_app, name="recipient")
 
 UI_SCRIPT = Path(__file__).parent / "ui" / "app.py"
 UI_THEME = {
@@ -231,6 +244,122 @@ def ui(
     for key, value in UI_THEME.items():
         args += [f"--{key}", value]
     raise typer.Exit(subprocess.call(args))
+
+
+@app.command()
+def links(
+    port: Annotated[int, typer.Option(help="Port for the link service.")] = 8600,
+    host: Annotated[str, typer.Option(help="Interface to listen on.")] = "127.0.0.1",
+) -> None:
+    """Serve the pages behind email links (confirm, unsubscribe) on email.public_base_url."""
+    import uvicorn
+
+    from radar.links.app import create_app
+
+    settings = _load_settings()
+    engine = _open(settings)
+    try:
+        web = create_app(settings, engine)
+    except RuntimeError as exc:
+        raise _fail(str(exc)) from exc
+    typer.echo(f"Link service on http://{host}:{port} (links in emails use "
+               f"{settings.email.public_base_url})")  # fmt: skip
+    uvicorn.run(web, host=host, port=port, log_level="warning", proxy_headers=True)
+
+
+# --- recipients ----------------------------------------------------------------------------
+
+RECIPIENT_STATUS = {
+    RecipientStatus.PENDING: "pending confirmation",
+    RecipientStatus.ACTIVE: "active",
+    RecipientStatus.UNSUBSCRIBED: "unsubscribed",
+    RecipientStatus.BOUNCED: "bounced",
+}
+
+
+@recipient_app.command("add")
+def recipient_add(email: str) -> None:
+    """Add an address and email it a confirmation link (double opt-in)."""
+    settings = _load_settings()
+    engine = _open(settings)
+    try:
+        added = pipeline.add_recipient(engine, settings, email)
+    except repo.RepoError as exc:
+        raise _fail(str(exc)) from exc
+    if added.confirmation_sent:
+        typer.echo(f"Added {added.email} (id {added.recipient_id}); confirmation email sent.")
+    else:
+        typer.echo(f"Added {added.email} (id {added.recipient_id}), but the confirmation was "
+                   f"not sent: {added.problem}")  # fmt: skip
+        typer.echo(f"Fix it, then run `radar recipient resend {added.recipient_id}`.")
+
+
+@recipient_app.command("list")
+def recipient_list() -> None:
+    """List recipients with status, owner and digest schedule."""
+    settings = _load_settings()
+    with Session(_open(settings)) as session:
+        recipients = repo.list_recipients(session)
+        if not recipients:
+            typer.echo("No recipients yet. Add one with `radar recipient add you@example.com`.")
+            return
+        for r in recipients:
+            owner = " (owner)" if r.is_owner else ""
+            schedule = notify.schedule_label(r) or "digest off"
+            typer.echo(f"{r.id:>3}  {r.email}{owner}  {RECIPIENT_STATUS[r.status]}  {schedule}")
+
+
+@recipient_app.command("resend")
+def recipient_resend(recipient_id: int) -> None:
+    """Send the confirmation email again."""
+    settings = _load_settings()
+    engine = _open(settings)
+    try:
+        pipeline.resend_confirmation(engine, settings, recipient_id)
+    except (repo.RepoError, MailerNotConfigured, TransportError) as exc:
+        raise _fail(str(exc)) from exc
+    typer.echo("Confirmation email sent.")
+
+
+@recipient_app.command("owner")
+def recipient_owner(recipient_id: int) -> None:
+    """Make a confirmed recipient the owner (gets system emails)."""
+    settings = _load_settings()
+    with Session(_open(settings)) as session:
+        try:
+            repo.set_owner(session, recipient_id)
+        except repo.RepoError as exc:
+            raise _fail(str(exc)) from exc
+    typer.echo(f"Recipient {recipient_id} is now the owner.")
+
+
+@recipient_app.command("test")
+def recipient_test(recipient_id: int) -> None:
+    """Email a test digest to a confirmed recipient."""
+    settings = _load_settings()
+    engine = _open(settings)
+    try:
+        subject = pipeline.send_test_digest(engine, settings, recipient_id)
+    except (repo.RepoError, MailerNotConfigured, TransportError) as exc:
+        raise _fail(str(exc)) from exc
+    typer.echo(f"Sent: {subject}")
+
+
+@recipient_app.command("remove")
+def recipient_remove(
+    recipient_id: int,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Remove a recipient and their email history."""
+    if not yes:
+        typer.confirm(f"Remove recipient {recipient_id}?", abort=True)
+    settings = _load_settings()
+    with Session(_open(settings)) as session:
+        try:
+            repo.remove_recipient(session, recipient_id)
+        except repo.RepoError as exc:
+            raise _fail(str(exc)) from exc
+    typer.echo(f"Removed recipient {recipient_id}")
 
 
 # --- competitors ---------------------------------------------------------------------------

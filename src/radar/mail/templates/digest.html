@@ -1,0 +1,54 @@
+{% extends "_layout.html" %}
+{% from "_macros.html" import badge, event_block, footer_block %}
+{% block label %}{{ 'First digest' if c.kind == 'first' else ('Weekly digest' if c.kind == 'weekly' else 'Daily digest') }}{% if c.test %} (test){% endif %}{% endblock %}
+{% block preheader %}{{ c.top[0].title if c.top else (c.groups[0].events[0].title if c.groups else 'No new updates') }}{% endblock %}
+{% block body %}
+{% if c.test %}
+<p style="margin:0 0 12px 0;padding:8px 10px;background:#FEF3C7;color:#92400E;font-size:13px;">This is a test digest. It does not change what you receive.</p>
+{% endif %}
+{% if c.kind == 'first' %}
+<p style="margin:0 0 12px 0;">Here's what your competitors published recently. From now on you'll get {{ c.frequency_label }} digests and instant alerts for new changes.</p>
+{% endif %}
+<p style="margin:0 0 6px 0;color:#374151;">{{ plural(c.changes, 'change') }} from {{ plural(c.competitors_changed, 'competitor') }} &middot; <strong>{{ c.total }} worth your time</strong></p>
+{% if c.type_counts %}
+<p style="margin:0 0 8px 0;font-size:12px;color:#6B7280;">{% for t, n in c.type_counts %}{{ badge(t) }} {{ n }}{% if not loop.last %}&nbsp;&nbsp;{% endif %}{% endfor %}</p>
+{% endif %}
+
+{% if c.total == 0 and not c.already_sent %}
+<p style="margin:16px 0;">No new updates worth your time this period.</p>
+{% endif %}
+
+{% if c.top %}
+<h2 style="font-size:15px;margin:20px 0 0 0;">Top updates</h2>
+{% for e in c.top %}{{ event_block(e, compact=True) }}{% endfor %}
+{% endif %}
+
+{% if c.groups %}
+<h2 style="font-size:15px;margin:20px 0 6px 0;">By competitor</h2>
+{% for g in c.groups %}
+<div style="margin:12px 0 4px 0;font-weight:700;">{{ g.name }} <span style="font-weight:400;color:#6B7280;">({{ plural(g.events | length, 'update') }})</span></div>
+{% for e in g.events %}
+<div style="margin:4px 0;font-size:13px;">{{ badge(e.event_type) }} <a href="{{ e.url }}" style="color:#111827;">{{ e.title }}</a>{% if e.score is not none %} <span style="color:#6B7280;">&middot; {{ e.score }}</span>{% endif %}</div>
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+{% if c.already_sent %}
+<h2 style="font-size:15px;margin:20px 0 6px 0;">Already sent</h2>
+{% for e in c.already_sent %}
+<div style="margin:4px 0;font-size:13px;color:#6B7280;">{{ e.competitor }}: <a href="{{ e.url }}" style="color:#6B7280;">{{ e.title }}</a></div>
+{% endfor %}
+{% endif %}
+
+{% if c.quiet %}
+<p style="margin:16px 0 0 0;font-size:13px;color:#6B7280;">No changes: {{ c.quiet | join(', ') }}</p>
+{% endif %}
+
+{% if c.broken_sources %}
+<div style="margin-top:20px;padding:10px 12px;background:#FEF3C7;color:#92400E;font-size:13px;">
+<strong>{{ plural(c.broken_sources | length, 'source') }} stopped working</strong> (you get this note as Radar's owner). Check them on the Competitors page:
+<ul style="margin:6px 0 0 18px;padding:0;">{% for s in c.broken_sources %}<li>{{ s }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% endblock %}
+{% block footer %}{{ footer_block(c.footer) }}{% endblock %}

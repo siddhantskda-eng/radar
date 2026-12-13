@@ -85,7 +85,10 @@ def test_stage_command(tmp_path: Path) -> None:
     assert ok.exit_code == 0, ok.output
     assert "detect" in ok.output and "fetch" not in ok.output
     unknown = runner.invoke(app, ["stage", "nope"])
-    assert unknown.exit_code == 1 and "stages: fetch, detect, classify" in unknown.output
+    assert (
+        unknown.exit_code == 1
+        and "stages: fetch, detect, classify, cluster, notify" in unknown.output
+    )
 
 
 def test_packaged_profile_template_matches_example() -> None:
@@ -93,3 +96,15 @@ def test_packaged_profile_template_matches_example() -> None:
     assert packaged.read_text(encoding="utf-8") == (REPO / "profile.example.md").read_text(
         encoding="utf-8"
     )
+
+
+def test_recipient_commands_without_email_setup(tmp_path: Path) -> None:
+    added = runner.invoke(app, ["recipient", "add", "a@example.com"])
+    assert added.exit_code == 0, added.output
+    assert "confirmation was not sent" in added.output and "smtp.host" in added.output
+    listed = runner.invoke(app, ["recipient", "list"])
+    assert "a@example.com" in listed.output and "pending confirmation" in listed.output
+    assert runner.invoke(app, ["recipient", "add", "nope"]).exit_code == 1
+    resend = runner.invoke(app, ["recipient", "resend", "1"])
+    assert resend.exit_code == 1 and "Email is not set up" in resend.output
+    assert runner.invoke(app, ["recipient", "remove", "1", "--yes"]).exit_code == 0

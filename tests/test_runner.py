@@ -24,6 +24,7 @@ class FakeStage:
     name = "fake"
     version = "1"
     needs_llm = False
+    needs_mailer = False
 
     def __init__(self, keys: list[str], *, fail_times: dict[str, int] | None = None) -> None:
         self.keys = keys
@@ -141,4 +142,10 @@ def test_background_run_finishes(engine: Engine, tmp_path: Path) -> None:
         asyncio.run(asyncio.sleep(0.05))
     progress = pipeline.run_progress(engine, run_id)
     assert progress is not None and progress.run.status is RunStatus.DONE
-    assert [s.stage for s in progress.stages] == ["fetch", "detect", "classify"]
+    assert [s.stage for s in progress.stages] == [
+        "fetch",
+        "detect",
+        "classify",
+        "cluster",
+        "notify",
+    ]

@@ -49,6 +49,7 @@ class ClassifyStage:
     name = "classify"
     version = "1"
     needs_llm = True
+    needs_mailer = False
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
         ids = session.exec(

@@ -5,13 +5,24 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
 
-from radar.db.models import CandidateEvent, Change, Competitor, Event, FeedItem, Source
+from radar.db.models import (
+    CandidateEvent,
+    Change,
+    Competitor,
+    EmailEvent,
+    EmailSend,
+    Event,
+    FeedItem,
+    Recipient,
+    Source,
+)
 from radar.db.types import utcnow
 from radar.enums import (
     ChangeOutcome,
@@ -19,10 +30,12 @@ from radar.enums import (
     EventType,
     FetchMethod,
     Priority,
+    RecipientStatus,
     SourceKind,
     SourceLabel,
     SourceStatus,
 )
+from radar.settings import Settings
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
@@ -382,3 +395,197 @@ def last_check_at(session: Session) -> datetime | None:
 def _first_line(text: str, limit: int = 140) -> str:
     line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+# --- Recipients ----------------------------------------------------------------------------
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]{2,}$")
+
+
+def normalize_email(value: str) -> str:
+    email = value.strip()
+    if not _EMAIL_RE.match(email) or len(email) > 254:
+        raise RepoError(f"{value!r} is not an email address")
+    local, _, domain = email.rpartition("@")
+    return f"{local}@{domain.lower()}"
+
+
+def list_recipients(session: Session) -> list[Recipient]:
+    return list(session.exec(select(Recipient).order_by(col(Recipient.created_at))).all())
+
+
+def get_recipient(session: Session, recipient_id: int) -> Recipient:
+    recipient = session.get(Recipient, recipient_id)
+    if recipient is None:
+        raise RepoError(f"No recipient with id {recipient_id}")
+    return recipient
+
+
+def owner(session: Session) -> Recipient | None:
+    return session.exec(select(Recipient).where(col(Recipient.is_owner).is_(True))).first()
+
+
+def add_recipient(session: Session, email: str, settings: Settings) -> Recipient:
+    """A pending recipient with alert settings seeded from config. Re-adding an address
+    that unsubscribed or never confirmed makes it pending again (a new confirmation)."""
+    address = normalize_email(email)
+    existing = session.exec(
+        select(Recipient).where(func.lower(Recipient.email) == address.lower())
+    ).first()
+    if existing is not None:
+        if existing.status is RecipientStatus.ACTIVE:
+            raise RepoError(f"{address} already receives alerts")
+        if existing.status is RecipientStatus.BOUNCED:
+            raise RepoError(f"Email to {address} bounced; remove it and add it again to retry")
+        existing.status = RecipientStatus.PENDING
+        session.add(existing)
+        session.commit()
+        session.refresh(existing)
+        return existing
+    recipient = Recipient(
+        email=address,
+        timezone=settings.schedule.timezone,
+        digest_frequency=settings.digest.frequency,
+        digest_day=settings.digest.day,
+        digest_time=settings.digest.time,
+        digest_floor=settings.alerts.digest_floor,
+        send_empty=settings.digest.send_empty,
+        instant_threshold=settings.alerts.instant_threshold,
+        daily_cap=settings.alerts.daily_cap,
+    )
+    session.add(recipient)
+    session.commit()
+    session.refresh(recipient)
+    return recipient
+
+
+def confirm_recipient(session: Session, recipient_id: int, now: datetime) -> Recipient:
+    """Double opt-in done: active, first digest pending, owner if there is none yet."""
+    recipient = get_recipient(session, recipient_id)
+    if recipient.status is RecipientStatus.ACTIVE:
+        return recipient
+    recipient.status = RecipientStatus.ACTIVE
+    recipient.confirmed_at = now
+    recipient.first_digest_pending = True
+    if owner(session) is None:
+        recipient.is_owner = True
+    session.add(recipient)
+    session.commit()
+    session.refresh(recipient)
+    return recipient
+
+
+def unsubscribe_recipient(session: Session, recipient_id: int) -> Recipient:
+    recipient = get_recipient(session, recipient_id)
+    recipient.status = RecipientStatus.UNSUBSCRIBED
+    recipient.first_digest_pending = False
+    was_owner = recipient.is_owner
+    recipient.is_owner = False
+    session.add(recipient)
+    session.commit()
+    if was_owner:
+        _hand_over_owner(session)
+    session.refresh(recipient)
+    return recipient
+
+
+def remove_recipient(session: Session, recipient_id: int) -> None:
+    recipient = get_recipient(session, recipient_id)
+    was_owner = recipient.is_owner
+    session.delete(recipient)
+    session.commit()
+    if was_owner:
+        _hand_over_owner(session)
+
+
+def set_owner(session: Session, recipient_id: int) -> None:
+    recipient = get_recipient(session, recipient_id)
+    if recipient.status is not RecipientStatus.ACTIVE:
+        raise RepoError("Only a confirmed, active recipient can be the owner")
+    current = owner(session)
+    if current is not None and current.id != recipient.id:
+        current.is_owner = False
+        session.add(current)
+        session.flush()  # the partial unique index allows one owner at a time
+    recipient.is_owner = True
+    session.add(recipient)
+    session.commit()
+
+
+def _hand_over_owner(session: Session) -> None:
+    """The earliest-confirmed active recipient becomes owner, if any."""
+    if owner(session) is not None:
+        return
+    nxt = session.exec(
+        select(Recipient)
+        .where(Recipient.status == RecipientStatus.ACTIVE)
+        .order_by(col(Recipient.confirmed_at))
+    ).first()
+    if nxt is not None:
+        nxt.is_owner = True
+        session.add(nxt)
+        session.commit()
+
+
+RECIPIENT_SETTINGS = (
+    "timezone",
+    "digest_frequency",
+    "digest_day",
+    "digest_time",
+    "digest_floor",
+    "send_empty",
+)
+
+
+def update_recipient(session: Session, recipient_id: int, **values: object) -> Recipient:
+    """Change a recipient's digest settings (validated like config.yaml)."""
+    unknown = set(values) - set(RECIPIENT_SETTINGS)
+    if unknown:
+        raise RepoError(f"Unknown recipient settings: {', '.join(sorted(unknown))}")
+    recipient = get_recipient(session, recipient_id)
+    if "timezone" in values:
+        try:
+            ZoneInfo(str(values["timezone"]))
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise RepoError(f"Unknown time zone {values['timezone']!r}") from exc
+    if "digest_time" in values:
+        raw = str(values["digest_time"])
+        if not re.fullmatch(r"\d{2}:\d{2}", raw):
+            raise RepoError("Digest time must be HH:MM")
+        try:
+            time.fromisoformat(raw)
+        except ValueError as exc:
+            raise RepoError("Digest time must be HH:MM") from exc
+    if "digest_floor" in values:
+        floor = int(values["digest_floor"])  # type: ignore[call-overload]
+        if not 0 <= floor <= 100:
+            raise RepoError("Digest floor must be between 0 and 100")
+    for key, value in values.items():
+        setattr(recipient, key, value)
+    session.add(recipient)
+    session.commit()
+    session.refresh(recipient)
+    return recipient
+
+
+@dataclass(frozen=True)
+class SentEmail:
+    send: EmailSend
+    recipient: str
+    events: int
+
+
+def email_history(session: Session, limit: int = 50) -> list[SentEmail]:
+    counts = (
+        select(EmailEvent.email_send_id, func.count().label("n"))
+        .group_by(col(EmailEvent.email_send_id))
+        .subquery()
+    )
+    rows = session.exec(
+        select(EmailSend, Recipient.email, counts.c.n)
+        .join(Recipient, col(Recipient.id) == EmailSend.recipient_id)
+        .join(counts, counts.c.email_send_id == EmailSend.id, isouter=True)
+        .order_by(col(EmailSend.sent_at).desc())
+        .limit(limit)
+    ).all()
+    return [SentEmail(send=s, recipient=e, events=int(n or 0)) for s, e, n in rows]

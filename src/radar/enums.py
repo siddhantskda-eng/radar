@@ -114,6 +114,7 @@ class EmailStatus(StrEnum):
     SENT = "sent"
     FAILED = "failed"
     BOUNCED = "bounced"
+    SKIPPED = "skipped"  # a digest slot with nothing to send (digest.send_empty off)
 
 
 class RunTrigger(StrEnum):

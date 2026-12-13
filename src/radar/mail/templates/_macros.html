@@ -1,0 +1,25 @@
+{% macro badge(t) -%}
+<span style="display:inline-block;padding:1px 8px;border-radius:9px;font-size:11px;font-weight:700;background:{{ type_color[t][0] }};color:{{ type_color[t][1] }};">{{ type_label[t] }}</span>
+{%- endmacro %}
+
+{% macro event_block(e, compact=False) %}
+<div style="padding:14px 0;border-bottom:1px solid #E2E5EA;">
+  <div style="font-size:13px;color:#374151;"><strong>{{ e.competitor }}</strong> &middot; {{ badge(e.event_type) }} &middot; {{ e.date_label }}</div>
+  <div style="font-size:{{ '16px' if compact else '18px' }};font-weight:700;margin:4px 0;">{{ e.title }}</div>
+  <div style="font-size:14px;color:#374151;">{{ e.summary }}</div>
+  {% if e.reason %}
+  <div style="margin:8px 0;padding:8px 10px;background:#F6F7F9;border-left:3px solid #3A4FD6;font-size:13px;">{{ e.reason }}</div>
+  {% endif %}
+  <div style="margin-top:8px;font-size:13px;color:#4B5563;">
+    {% if e.evidence_removed %}<span style="color:#991B1B;">Removed:</span> <em style="text-decoration:line-through;color:#991B1B;">&ldquo;{{ e.evidence_quote }}&rdquo;</em>{% else %}<em>&ldquo;{{ e.evidence_quote }}&rdquo;</em>{% endif %}
+  </div>
+  <div style="margin-top:4px;font-size:13px;">Source: <a href="{{ e.url }}" style="color:#3A4FD6;">{{ e.source_name }}</a>{% if e.more_sources %} &middot; +{{ e.more_sources }} more source{{ 's' if e.more_sources > 1 }}{% endif %}</div>
+</div>
+{% endmacro %}
+
+{% macro footer_block(f) %}
+<div>You get this because you added {{ f.watched | join(', ') if f.watched else 'competitors' }} to Radar.</div>
+{% if f.schedule_label %}<div>Digest frequency: {{ f.schedule_label }}. Change it on Radar's Alerts page.</div>{% endif %}
+<div><a href="{{ f.unsubscribe_url }}" style="color:#6B7280;">Unsubscribe</a> from all Radar emails to {{ f.recipient }}.</div>
+<div style="margin-top:8px;">Sent by {{ f.sender_name }}{% if f.sender_contact %} &middot; {{ f.sender_contact }}{% endif %}{% if f.postal_address %} &middot; {{ f.postal_address }}{% endif %}</div>
+{% endmacro %}

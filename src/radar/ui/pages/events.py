@@ -18,10 +18,10 @@ from sqlmodel import Session
 from radar import pipeline
 from radar.db import repo
 from radar.enums import ChangeOutcome, EventType, RunTrigger, SourceKind
+from radar.labels import LABEL_NAMES, TYPE_LABELS
 from radar.ui import state
-from radar.ui.components.badges import TYPE_LABELS, relative_time, short_date, type_pill
+from radar.ui.components.badges import relative_time, short_date, type_pill
 from radar.ui.components.diff_view import diff_html
-from radar.ui.components.labels import LABEL_NAMES
 
 TABLE_VERSION = "events.table_version"  # bumped to clear the table's selection
 TEXT_PREVIEW_CHARS = 1500

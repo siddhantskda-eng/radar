@@ -75,8 +75,10 @@ radar/
   profile.example.md        # template for the user's product profile
   .env.example              # OPENAI_API_KEY, SMTP or provider key, LINK_SECRET
   src/radar/
-    cli.py                  # Typer: init, serve, ui, run, stage <name>, discover, eval, demo, doctor, purge,
-                            #   competitor (add/list/pause/resume/remove), source (add/list/approve/reject/remove)
+    cli.py                  # Typer: init, serve, ui, links, run, stage <name>, discover, eval, demo, doctor, purge,
+                            #   competitor (add/list/pause/resume/remove), source (add/list/approve/reject/remove),
+                            #   recipient (add/list/resend/owner/test/remove)
+    labels.py               # display names and badge colours shared by the UI and emails
     doctor.py               # setup checks behind `radar doctor`
     enums.py                # shared enums (event types, statuses, kinds)
     logs.py                 # structlog JSON file + console setup
@@ -113,12 +115,14 @@ radar/
       prompts/              # versioned .md prompt files (classify.v1.md, ...); id = file stem
       discovery_agent.py    # source discovery: agent loop and tools over code-built candidates
     mail/
-      render.py             # Jinja2 -> HTML (inlined) + text
-      templates/            # instant.html, digest.html, confirm.html, *.txt
-      transport.py          # SMTP, Resend adapters (Postmark, SES, SendGrid P1)
+      content.py            # what an email says, as plain data built from stored fields
+      render.py             # Jinja2 -> HTML (inline styles) + text
+      templates/            # digest.html, confirm.html, *.txt, _layout.html, _macros.html (instant.html: step 6)
+      mailer.py             # signed links, deliver + send log, default_mailer / mailer_problem
+      transport.py          # SMTP (Resend in step 8; Postmark, SES, SendGrid P1)
       tokens.py             # signed, expiring link tokens
     links/
-      app.py                # FastAPI: /c, /f, /m, /u, /u/one-click
+      app.py                # FastAPI: /c, /u, /u/one-click (/f, /m: step 6); `radar links` serves it
     profile/
       store.py              # load, save, version profile.md
     db/
@@ -127,7 +131,7 @@ radar/
     ui/
       app.py
       pages/events.py  competitors.py  alerts.py  profile.py  runs.py  setup.py
-      components/event_panel.py  diff_view.py  badges.py  labels.py
+      components/event_panel.py  diff_view.py  badges.py
   data/                     # gitignored: radar.db, profile.md, profiles/, snapshots/, logs/
   evals/                    # labelled changes + eval runner
   tests/                    # unit, adapter fixtures, email snapshots, end-to-end
@@ -329,14 +333,17 @@ score = min(100, round(100 * raw * feedback_factor))
 3. Group up to 3 events per email; generate `EmailSummary` for each event (balanced tier) if not already stored.
 4. Render HTML and text, send, then insert `email_send` and `email_event` rows in one transaction after the transport accepts the message. A crash before insert means at most one resend on the next run, which is detected by the provider message id when available.
 
-**Digest path** (scheduler, per recipient):
+**Digest path** (the `notify` stage at the end of every run; the scheduler tick in step 8 runs it too; until then `radar stage notify` sends due digests):
 
-1. Window = since the recipient's last digest (or 1 day / 7 days on first scheduled send).
+0. Slots: `daily:<local date>` or `weekly:<local date of the digest day>` in the recipient's time zone. The latest slot whose time has passed is due if it is not before the recipient confirmed and no `email_send` row holds it. Missed slots are not backfilled: the window below covers them.
+1. Window = since the recipient's last digest, sent or skipped (or 1 day / 7 days on first scheduled send).
 2. Select events with `score ≥ recipient.digest_floor` and type weight > 0, updated in the window, not muted, and not in any earlier digest `email_event` for this recipient (so an event that gains a source after appearing in a digest is not listed again). Events already sent instantly appear as "Already sent" lines. Top events = up to 5 of the rest by score, including high scorers held back by the cap or by instant alerts being off.
-3. Skip sending when empty unless `digest.send_empty` is on.
+3. Skip sending when empty unless `digest.send_empty` is on; the slot is still logged (`email_send.status = skipped`) so it is not reconsidered.
 4. Render, send and log as above, writing an `email_event` row of kind digest for every event listed.
 
-**First (catch-up) digest.** When a recipient is confirmed, `recipient.first_digest_pending` is set. After the next run that covers all approved sources finishes, the tick sends a one-off digest (kind `digest`, flagged first) with every event of score ≥ the digest floor from the last `baseline.catch_up_days`, including catch-up events, then clears the flag. The regular schedule continues from there.
+**First (catch-up) digest.** When a recipient is confirmed, `recipient.first_digest_pending` is set. Once every approved source of an active competitor has been fetched since the confirmation, no change waits for classification and no candidate waits for clustering, notify sends a one-off digest (kind `digest`, slot `first:<confirmed_at>`, flagged first) with every event of score ≥ the digest floor first seen in the last `baseline.catch_up_days`, including catch-up events, then clears the flag. It is sent even when empty, so a new recipient knows alerts work. Regular digests wait until it has gone out, then continue on schedule. A recipient whose digest is off gets no first digest until digests are turned on.
+
+**Until step 6.** The interim `cluster` stage (version 0) makes one event per candidate, without merging or embeddings; events have no score yet, so digests include unscored events and order them by date after any scored ones. The step-6 cluster stage only picks up candidates without an event, so nothing is clustered twice.
 
 **System emails.** Budget warnings and the broken-sources notice go to the recipient with `is_owner = true` (the first confirmed recipient, changeable on the Alerts page). The broken-sources notice is part of the owner's next digest; if the owner's digest is off, it is sent as a weekly system email.
 
@@ -352,9 +359,9 @@ No GET request changes state. Email security scanners (Outlook Safe Links, corpo
 | `/u/{token}` | GET shows page, POST applies | Unsubscribe |
 | `/u/one-click/{token}` | POST | RFC 8058 one-click unsubscribe, no page |
 
-Links use `public_base_url`. On localhost the links only work on the same machine; the UI offers the same actions.
+Links use `public_base_url`. On localhost the links only work on the same machine; the UI offers the same actions. Confirm and unsubscribe tokens carry the recipient's address as their target and are refused if it no longer matches, because SQLite can reuse the id of a removed recipient. Pages send `Referrer-Policy: no-referrer`, a strict CSP and `X-Frame-Options: DENY`, since tokens are in the URL. Confirm links expire after 7 days.
 
-**Headers.** `From: "<sender.name> via Radar" <alerts@your-domain>`, `Reply-To` sender contact, `List-Unsubscribe: <https://.../u/one-click/{token}>, <mailto:...>`, `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, `Message-ID` on your domain. No open or click tracking.
+**Headers.** `From: "<sender.name> via Radar" <alerts@your-domain>`, `Reply-To` sender contact, `List-Unsubscribe: <https://.../u/one-click/{token}>, <mailto:...>`, `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, `Message-ID` on your domain. No open or click tracking. Messages are serialized with a 998-character line limit and sent as bytes; with the default 78, Python RFC 2047-encodes the long one-click URL and mail clients can no longer use it.
 
 **Transport (`mail/transport.py`).**
 
@@ -384,7 +391,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `recipient` | id, email, status (pending, active, unsubscribed, bounced), is_owner, timezone, digest_frequency, digest_day, digest_time, digest_floor, send_empty, instant_on, instant_threshold, daily_cap, first_digest_pending, confirmed_at | unique(email); partial unique(is_owner) where is_owner | The single source of truth for alert settings; `config.alerts` and `config.digest` only seed new rows |
 | `mute` | id, recipient_id, competitor_id, event_type, keyword, created_at | index(recipient_id) | Any of the three may be null |
 | `feedback` | id, recipient_id, event_id, value (+1, -1), via (email, ui), created_at | unique(recipient_id, event_id) | |
-| `email_send` | id, recipient_id, kind (instant, digest, confirm, test, system), subject, slot (e.g. `weekly:2026-12-14`), is_first_digest, provider_message_id, status, sent_at | index(recipient_id, sent_at); unique(recipient_id, slot) | The slot makes a scheduled digest at most once per recipient |
+| `email_send` | id, recipient_id, kind (instant, digest, confirm, test, system), subject, slot (e.g. `weekly:2026-12-14`, `first:<confirmed_at>`), is_first_digest, provider_message_id, status (sent, failed, bounced, skipped), sent_at | index(recipient_id, sent_at); unique(recipient_id, slot) | The slot makes a scheduled digest at most once per recipient |
 | `email_event` | email_send_id, recipient_id, event_id, kind (instant, digest) | unique(email_send_id, event_id); index(recipient_id, event_id, kind) | Never-email-twice check, for instant and digest |
 | `run`, `run_stage`, `stage_item` | trigger, params, status, cost_usd, tokens, counts, errors; `run_stage.note` explains a skipped or budget-stopped stage | index(run_id, stage) | Progress, resume and cost |
 | `run_lock` | id (always 1), run_id, holder (process id + host), heartbeat_at | primary key(id) | One run at a time across the scheduler and UI processes |

@@ -1,0 +1,9 @@
+{{ c.sender_name }} added {{ c.recipient }} to Radar, which emails updates about competitors' product, pricing and partnership changes.
+
+Confirm: {{ c.confirm_url }}
+
+If you didn't expect this, ignore it and you'll get nothing else. The link works for 7 days.
+
+--
+Sent by {{ c.sender_name }}{% if c.sender_contact %} - {{ c.sender_contact }}{% endif %}{% if c.postal_address %} - {{ c.postal_address }}{% endif %}
+

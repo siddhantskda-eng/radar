@@ -16,6 +16,7 @@ from radar.sources.web.fetcher import Fetcher
 
 if TYPE_CHECKING:
     from radar.llm.client import LLM
+    from radar.mail.mailer import Mailer
 
 
 @dataclass
@@ -27,6 +28,7 @@ class StageContext:
     fetcher: Fetcher
     now: Callable[[], datetime]
     llm: LLM | None = None
+    mailer: Mailer | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class Stage(Protocol):
     name: str
     version: str
     needs_llm: bool  # skipped, with a note, when no LLM is configured
+    needs_mailer: bool  # skipped, with a note, when email is not configured
 
     def pending(self, session: Session, run: Run, ctx: StageContext) -> list[str]:
         """Item keys this run should process. Keys already done for this version are skipped

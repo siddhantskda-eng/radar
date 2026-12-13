@@ -170,3 +170,39 @@ def test_events_page_shows_type_summary_and_evidence(tmp_path: Path) -> None:
     show_dropped.set_value(True).run()
     df = at.dataframe[0].value
     assert sorted(df["Type"]) == ["Dropped: noise", "Pricing"]
+
+
+ALERTS = str(Path(__file__).resolve().parents[1] / "src" / "radar" / "ui" / "pages" / "alerts.py")
+
+
+def test_alerts_page_empty_with_setup_warning() -> None:
+    at = AppTest.from_file(ALERTS, default_timeout=30).run()
+    assert not at.exception
+    assert at.title[0].value == "Email alerts"
+    assert any("Email is not set up yet" in str(w.value) for w in at.warning)
+    assert "No recipients yet" in page_text(at)
+
+
+def test_alerts_page_lists_recipients_and_saves_digest(tmp_path: Path) -> None:
+    from radar.enums import DigestFrequency
+    from radar.settings import Settings
+
+    engine = open_db(tmp_path / "data" / "radar.db")
+    with Session(engine) as s:
+        r = repo.add_recipient(s, "a@example.com", Settings())
+        assert r.id is not None
+        repo.confirm_recipient(s, r.id, r.created_at)
+        rid = r.id
+
+    at = AppTest.from_file(ALERTS, default_timeout=30).run()
+    assert not at.exception
+    df = at.dataframe[0].value
+    assert list(df["Email"]) == ["a@example.com"]
+    assert list(df["Status"]) == ["Active"] and list(df["Owner"]) == ["Owner"]
+    assert any(b.label == "Send test digest" for b in at.button)
+
+    at.segmented_control[0].set_value(DigestFrequency.DAILY)
+    next(b for b in at.button if b.label == "Save digest settings").click().run()
+    assert not at.exception
+    with Session(engine) as s:
+        assert repo.get_recipient(s, rid).digest_frequency is DigestFrequency.DAILY

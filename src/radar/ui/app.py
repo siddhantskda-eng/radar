@@ -22,6 +22,7 @@ page = st.navigation(
     [
         st.Page(PAGES / "events.py", title="Events", default=True),
         st.Page(PAGES / "competitors.py", title="Competitors"),
+        st.Page(PAGES / "alerts.py", title="Alerts"),
     ],
     position="sidebar",
 )

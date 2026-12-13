@@ -8,31 +8,44 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine
 from sqlmodel import Session, col, select
 
 from radar.db import repo
-from radar.db.models import Run, RunStage, Source
-from radar.enums import RunStatus, RunTrigger, SourceLabel, SourceStatus
+from radar.db.models import Recipient, Run, RunStage, Source
+from radar.db.types import utcnow
+from radar.enums import EmailKind, RecipientStatus, RunStatus, RunTrigger, SourceLabel, SourceStatus
 from radar.llm.client import LLMFactory, default_llm
+from radar.mail.mailer import MailerFactory, MailerNotConfigured, default_mailer, require_mailer
+from radar.mail.render import render_digest
+from radar.mail.transport import TransportError
 from radar.pipeline import lock
 from radar.pipeline.registry import default_stages
 from radar.pipeline.runner import FetcherFactory, Runner, default_fetcher
 from radar.settings import Settings
 from radar.sources.inspect import Inspection, SourceRejected, inspect_url
+from radar.stages import notify
 from radar.stages.base import Stage
 
+TEST_DIGEST_DAYS = 30
+
 __all__ = [
+    "RecipientAdded",
     "RunProgress",
     "SourceRejected",
+    "add_recipient",
     "add_source",
     "approve_sources",
     "cancel",
     "latest_run",
+    "resend_confirmation",
     "run_progress",
+    "send_test_digest",
     "start_run",
 ]
 
@@ -52,6 +65,8 @@ def start_run(
     stages: Sequence[Stage] | None = None,
     fetcher_factory: FetcherFactory = default_fetcher,
     llm_factory: LLMFactory = default_llm,
+    mailer_factory: MailerFactory = default_mailer,
+    now: Callable[[], datetime] = utcnow,
 ) -> int | None:
     """Start a run. Returns its id, or None if another run holds the lock.
 
@@ -84,6 +99,8 @@ def start_run(
         stages or default_stages(),
         fetcher_factory=fetcher_factory,
         llm_factory=llm_factory,
+        mailer_factory=mailer_factory,
+        now=now,
     )
     if background:
         thread = threading.Thread(
@@ -186,3 +203,105 @@ async def _inspect(settings: Settings, url: str, label: SourceLabel) -> Inspecti
 async def _robots_allowed(settings: Settings, urls: list[str]) -> dict[str, bool]:
     async with default_fetcher(settings) as fetcher:
         return {url: await fetcher.allowed(url) for url in urls}
+
+
+# --- Recipients and email ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RecipientAdded:
+    recipient_id: int
+    email: str
+    confirmation_sent: bool
+    problem: str | None = None  # why the confirmation was not sent
+
+
+def add_recipient(
+    engine: Engine,
+    settings: Settings,
+    email: str,
+    *,
+    mailer_factory: MailerFactory = default_mailer,
+) -> RecipientAdded:
+    """Add a pending recipient and email them a confirmation link (double opt-in).
+
+    The address is stored even if email is not set up yet, so the confirmation can be
+    resent later. Raises repo.RepoError for an invalid or already active address.
+    """
+    with Session(engine) as session:
+        recipient = repo.add_recipient(session, email, settings)
+        session.expunge(recipient)
+    assert recipient.id is not None
+    try:
+        _send_confirmation(engine, settings, recipient, mailer_factory)
+    except (MailerNotConfigured, TransportError) as exc:
+        return RecipientAdded(recipient.id, recipient.email, False, str(exc))
+    return RecipientAdded(recipient.id, recipient.email, True)
+
+
+def resend_confirmation(
+    engine: Engine,
+    settings: Settings,
+    recipient_id: int,
+    *,
+    mailer_factory: MailerFactory = default_mailer,
+) -> None:
+    """Raises repo.RepoError, MailerNotConfigured or TransportError with a user message."""
+    with Session(engine) as session:
+        recipient = repo.get_recipient(session, recipient_id)
+        if recipient.status is RecipientStatus.ACTIVE:
+            raise repo.RepoError(f"{recipient.email} has already confirmed")
+        if recipient.status is RecipientStatus.UNSUBSCRIBED:
+            recipient.status = RecipientStatus.PENDING
+            session.add(recipient)
+            session.commit()
+            session.refresh(recipient)
+        session.expunge(recipient)
+    _send_confirmation(engine, settings, recipient, mailer_factory)
+
+
+def _send_confirmation(
+    engine: Engine, settings: Settings, recipient: Recipient, mailer_factory: MailerFactory
+) -> None:
+    mailer = require_mailer(settings, mailer_factory)
+    asyncio.run(mailer.send_confirmation(engine, recipient))
+
+
+def send_test_digest(
+    engine: Engine,
+    settings: Settings,
+    recipient_id: int,
+    *,
+    mailer_factory: MailerFactory = default_mailer,
+) -> str:
+    """Email a test digest built from the last 30 days of events (or examples when there
+    are none). Changes nothing about what the recipient gets next. Returns the subject."""
+    mailer = require_mailer(settings, mailer_factory)
+    now = mailer.now()
+    with Session(engine) as session:
+        recipient = repo.get_recipient(session, recipient_id)
+        if recipient.status is not RecipientStatus.ACTIVE:
+            raise repo.RepoError(
+                f"{recipient.email} has not confirmed; Radar only emails confirmed addresses"
+            )
+        page_url, one_click = mailer.unsubscribe_urls(recipient)
+        content = notify.build_digest(
+            session,
+            settings,
+            recipient,
+            kind=notify.digest_kind(recipient),
+            since=now - timedelta(days=TEST_DIGEST_DAYS),
+            until=now,
+            unsubscribe_url=page_url,
+            test=True,
+        )
+        session.expunge(recipient)
+    if content.total == 0 and not content.already_sent:
+        local = now.astimezone(ZoneInfo(recipient.timezone))
+        samples = notify.sample_items(f"{local:%-d %b}")
+        content = replace(content, top=samples, changes=len(samples), competitors_changed=1)
+    rendered = render_digest(content)
+    asyncio.run(
+        mailer.deliver(engine, recipient, rendered, kind=EmailKind.TEST, unsubscribe_url=one_click)
+    )
+    return rendered.subject
