@@ -189,6 +189,22 @@ class JobRole(SQLModel, table=True):
 
 class Change(SQLModel, table=True):
     __tablename__ = "change"
+    __table_args__ = (
+        # At most one change per snapshot and per feed item: re-running detect after a
+        # crash can never create a duplicate. Partial, because each column is often NULL.
+        Index(
+            "uq_change_after_snapshot",
+            "after_snapshot_id",
+            unique=True,
+            sqlite_where=text("after_snapshot_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_change_feed_item",
+            "feed_item_id",
+            unique=True,
+            sqlite_where=text("feed_item_id IS NOT NULL"),
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     source_id: int = _fk("source.id")

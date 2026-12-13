@@ -1,7 +1,7 @@
 """Command line: `radar <command>`.
 
-Available: init, doctor, run, ui, competitor, source, version. The other commands in
-ARCHITECTURE.md (serve, stage, discover, eval, demo, purge) arrive with the steps that
+Available: init, doctor, run, stage, ui, competitor, source, version. The other commands in
+ARCHITECTURE.md (serve, discover, eval, demo, purge) arrive with the steps that
 build them.
 """
 
@@ -25,6 +25,7 @@ from radar.db.session import current_revision, make_engine, migrate, open_db
 from radar.doctor import Status, load_context, run_checks
 from radar.enums import CompetitorStatus, Priority, RunStatus, RunTrigger, SourceLabel, SourceStatus
 from radar.logs import configure_logging
+from radar.pipeline.registry import stage_named
 from radar.settings import CONFIG_PATH_ENV, Settings
 
 app = typer.Typer(
@@ -179,10 +180,33 @@ def run(
     )
     if run_id is None:
         raise _fail("Another run is in progress; try again when it finishes.")
+    _report_run(engine, run_id)
+
+
+@app.command()
+def stage(
+    name: Annotated[str, typer.Argument(help="Stage to run, e.g. detect.")],
+) -> None:
+    """Run a single stage over everything pending for it (e.g. `radar stage detect`)."""
+    settings = _load_settings()
+    try:
+        chosen = stage_named(name)
+    except KeyError as exc:
+        raise _fail(str(exc.args[0])) from exc
+    engine = _open(settings)
+    run_id = pipeline.start_run(
+        engine, settings, trigger=RunTrigger.MANUAL, background=False, stages=[chosen]
+    )
+    if run_id is None:
+        raise _fail("Another run is in progress; try again when it finishes.")
+    _report_run(engine, run_id)
+
+
+def _report_run(engine: Engine, run_id: int) -> None:
     progress = pipeline.run_progress(engine, run_id)
     assert progress is not None
-    for stage in progress.stages:
-        typer.echo(f"{stage.stage:<10} {stage.done}/{stage.total} done, {stage.failed} failed")
+    for row in progress.stages:
+        typer.echo(f"{row.stage:<10} {row.done}/{row.total} done, {row.failed} failed")
     typer.echo(f"Run {run_id}: {progress.run.status.value}")
     if progress.run.error:
         typer.echo(progress.run.error, err=True)

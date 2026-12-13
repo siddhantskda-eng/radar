@@ -76,7 +76,16 @@ def test_run_with_nothing_due(tmp_path: Path) -> None:
     result = runner.invoke(app, ["run"])
     assert result.exit_code == 0, result.output
     assert "fetch" in result.output and "0/0" in result.output
+    assert "detect" in result.output
     assert "done" in result.output
+
+
+def test_stage_command(tmp_path: Path) -> None:
+    ok = runner.invoke(app, ["stage", "detect"])
+    assert ok.exit_code == 0, ok.output
+    assert "detect" in ok.output and "fetch" not in ok.output
+    unknown = runner.invoke(app, ["stage", "nope"])
+    assert unknown.exit_code == 1 and "stages: fetch, detect" in unknown.output
 
 
 def test_packaged_profile_template_matches_example() -> None:

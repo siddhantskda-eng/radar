@@ -148,7 +148,8 @@ def test_page_snapshots_only_when_text_changes(engine: Engine, settings: Setting
     assert snaps[0].content_hash != snaps[1].content_hash
     assert "Plans v2" in (settings.data_dir / snaps[1].text_path).read_text()
     src = source(engine, sid)
-    assert src.baseline_at is not None and src.last_change_at is None
+    # The baseline is not a change; the v1 -> v2 edit is, so detect set last_change_at.
+    assert src.baseline_at is not None and src.last_change_at is not None
 
 
 def test_conditional_get_uses_stored_etag(engine: Engine, settings: Settings) -> None:
@@ -189,7 +190,9 @@ def test_due_sources_only_and_priority_interval(engine: Engine, settings: Settin
     before = len(web.requests)
     r = run(engine, settings, web)
     with Session(engine) as s:
-        stage = s.exec(select(RunStage).where(RunStage.run_id == r.id)).one()
+        stage = s.exec(
+            select(RunStage).where(RunStage.run_id == r.id, RunStage.stage == "fetch")
+        ).one()
     assert stage.total == 0
     assert len(web.requests) == before
 
@@ -244,7 +247,9 @@ def test_failing_source_does_not_block_others(engine: Engine, settings: Settings
     r = run(engine, settings, web)
     assert r.status is RunStatus.PARTIAL
     with Session(engine) as s:
-        stage = s.exec(select(RunStage).where(RunStage.run_id == r.id)).one()
+        stage = s.exec(
+            select(RunStage).where(RunStage.run_id == r.id, RunStage.stage == "fetch")
+        ).one()
         assert (stage.total, stage.done, stage.failed) == (2, 1, 1)
         assert s.exec(select(Snapshot).where(Snapshot.source_id == ok)).first() is not None
 

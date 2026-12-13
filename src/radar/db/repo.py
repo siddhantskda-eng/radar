@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
 
-from radar.db.models import Competitor, Event, Source
+from radar.db.models import Change, Competitor, Event, FeedItem, Source
 from radar.db.types import utcnow
 from radar.enums import (
     CompetitorStatus,
@@ -249,3 +249,88 @@ def proposed_source_ids(session: Session, competitor_id: int) -> list[int]:
         )
     ).all()
     return [r for r in rows if r is not None]
+
+
+# --- Changes (the Events page until classification arrives) --------------------------------
+
+
+@dataclass(frozen=True)
+class ChangeRow:
+    change: Change
+    source: Source
+    competitor: Competitor
+    feed_item: FeedItem | None
+
+    @property
+    def is_removal(self) -> bool:
+        return not self.change.added_text.strip() and bool(self.change.removed_text.strip())
+
+    @property
+    def title(self) -> str:
+        """A one-line headline: the feed item's title, else the first changed line."""
+        if self.feed_item is not None and self.feed_item.title:
+            return self.feed_item.title
+        if self.is_removal:
+            return "Removed: " + _first_line(self.change.removed_text)
+        return _first_line(self.change.added_text)
+
+    @property
+    def url(self) -> str:
+        if self.feed_item is not None and self.feed_item.url:
+            return self.feed_item.url
+        return self.source.url
+
+    @property
+    def when(self) -> datetime:
+        """When it happened: the item's publication time if known, else detection time."""
+        if self.feed_item is not None and self.feed_item.published_at is not None:
+            return self.feed_item.published_at
+        return self.change.detected_at
+
+
+def list_changes(
+    session: Session,
+    *,
+    competitor_ids: list[int] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    search: str | None = None,
+    include_catch_up: bool = True,
+    limit: int = 500,
+) -> list[ChangeRow]:
+    """Changes newest first, with their source, competitor and feed item."""
+    query = (
+        select(Change, Source, Competitor, FeedItem)
+        .join(Source, col(Source.id) == Change.source_id)
+        .join(Competitor, col(Competitor.id) == Source.competitor_id)
+        .join(FeedItem, col(FeedItem.id) == Change.feed_item_id, isouter=True)
+    )
+    if competitor_ids:
+        query = query.where(col(Competitor.id).in_(competitor_ids))
+    if since is not None:
+        query = query.where(Change.detected_at >= since)
+    if until is not None:
+        query = query.where(Change.detected_at < until)
+    if not include_catch_up:
+        query = query.where(col(Change.catch_up).is_(False))
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                col(Change.added_text).ilike(like),
+                col(Change.removed_text).ilike(like),
+                col(FeedItem.title).ilike(like),
+            )
+        )
+    rows = session.exec(query.order_by(col(Change.detected_at).desc()).limit(limit)).all()
+    result = [ChangeRow(change=c, source=s, competitor=comp, feed_item=f) for c, s, comp, f in rows]
+    return sorted(result, key=lambda r: r.when, reverse=True)
+
+
+def last_check_at(session: Session) -> datetime | None:
+    return session.exec(select(func.max(Source.last_fetched_at))).one()
+
+
+def _first_line(text: str, limit: int = 140) -> str:
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"

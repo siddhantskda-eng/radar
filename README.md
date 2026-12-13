@@ -6,7 +6,8 @@ sources you approve, detects real changes, groups duplicates into one event, sco
 event against your own product, and emails a short brief with the evidence.
 
 > Status: early development (build steps 1 and 2 of 9: skeleton, database, `radar doctor`;
-> competitors, sources, fetching with baseline, run lock, Competitors page).
+> competitors, sources, fetching with baseline, run lock, Competitors page; step 3: change
+> detection with the cosmetic filter, Events page listing raw changes).
 > See [PRD.md](PRD.md), [DESIGN.md](DESIGN.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Quick start

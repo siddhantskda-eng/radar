@@ -75,7 +75,7 @@ radar/
   profile.example.md        # template for the user's product profile
   .env.example              # OPENAI_API_KEY, SMTP or provider key, LINK_SECRET
   src/radar/
-    cli.py                  # Typer: init, serve, ui, run, stage, discover, eval, demo, doctor, purge,
+    cli.py                  # Typer: init, serve, ui, run, stage <name>, discover, eval, demo, doctor, purge,
                             #   competitor (add/list/pause/resume/remove), source (add/list/approve/reject/remove)
     doctor.py               # setup checks behind `radar doctor`
     enums.py                # shared enums (event types, statuses, kinds)
@@ -126,7 +126,7 @@ radar/
     ui/
       app.py
       pages/events.py  competitors.py  alerts.py  profile.py  runs.py  setup.py
-      components/event_panel.py  diff_view.py  badges.py
+      components/event_panel.py  diff_view.py  badges.py  labels.py
   data/                     # gitignored: radar.db, profile.md, profiles/, snapshots/, logs/
   evals/                    # labelled changes + eval runner
   tests/                    # unit, adapter fixtures, email snapshots, end-to-end
@@ -215,13 +215,13 @@ class SourceAdapter(Protocol):
 
 ## Change detection (`detect/`)
 
-1. **Normalize** extracted text: Unicode NFKC, collapse whitespace, drop lines matching volatile patterns (dates, times, "© <year>", counters such as "1,234 customers", session ids, cookie banner text), split into blocks by paragraph and heading.
-2. **Hash** the normalized text (SHA-256); identical hash means no change.
-3. **Diff** block lists with `difflib.SequenceMatcher`; collect added and removed blocks.
-4. **Cosmetic filter:** drop the change if added plus removed meaningful text is under `detect.min_chars` (default 40), or every changed block matches `detect.ignore_patterns`, or the only changes are reordering.
-5. Store a `change` row: source, before and after snapshot ids, added text, removed text, size. Removals are kept: a change whose only text is removed (a plan, partner or feature taken away) is a valid change.
+1. **Normalize** (`detect/normalize.py`): split the extracted text into blocks (one per paragraph, heading or table row). Each block keeps its original text and gets a comparison key: Unicode NFKC, lowercased, whitespace collapsed, and volatile tokens replaced by a placeholder: dates in any common format, times, relative times ("3 hours ago"), "© <year>", reading times, UUIDs and long opaque ids, social-proof counters (only 1,000+ or "10k+" followed by a count noun; "up to 10 users" is a plan limit and stays), and `detect.ignore_patterns`. Pricing pages never mask counters. Blocks that are only a volatile token plus filler ("Last updated: …", "© 2026 Acme Inc. All rights reserved.") and cookie-banner lines are dropped. Prices, limits and version numbers are never masked.
+2. **Hash:** fetch stores a new snapshot only when the extracted text's SHA-256 differs, so detect only sees snapshots that changed.
+3. **Diff** (`detect/diff.py`) block keys with `difflib.SequenceMatcher`. Within a replaced range, an old and a new block with similarity ≥ 0.6 are one *edited* block; others are added or removed. A block removed in one place and added unchanged in another only *moved* and cancels out.
+4. **Cosmetic filter:** the change size counts meaningful characters (letters and digits, placeholders excluded): whole added and removed blocks, but only the characters that actually changed inside an edited block, so a typo fix in a long paragraph stays small. Drop the change if the keys are identical, if only the order changed, or if the size is under `detect.min_chars` (default 40), unless a number changed inside an edited block ("$29" → "$39").
+5. Store a `change` row: source, before and after snapshot ids, added text (new blocks plus the new wording of edited blocks, where evidence quotes come from), removed text, size. Removals are kept: a change whose only text is removed (a plan, partner or feature taken away) is a valid change. Detect also sets `source.last_change_at`. Unique partial indexes allow at most one change per snapshot and per feed item, so a re-run never duplicates.
 
-Feed, news, jobs and imap changes skip steps 1 to 4: each new item is a change with its own text.
+Feed, news, jobs and imap changes skip steps 1 to 4: each new item that is not baseline is a change whose text is the title plus the item's text; catch-up items become catch-up changes and do not move `last_change_at`. Until build step 4 adds `PricingTable` extraction, pricing pages use the text diff above (with counters kept).
 
 **Manual sources.** When the user adds a URL, `sources/inspect.py` fetches it: a feed is stored as a feed; for a blog, changelog or newsroom page, a feed for that page's own section (advertised under its path, or at `<page>/feed/`) is used instead of the page. A site-wide feed is used only for a blog page or the site root, because a changelog page often advertises the site's blog feed. Pages with no readable text (JavaScript-only) and pages robots.txt disallows are refused with a message.
 

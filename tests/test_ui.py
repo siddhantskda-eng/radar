@@ -22,10 +22,10 @@ def page_text(at: AppTest) -> str:
     return "\n".join(parts)
 
 
-def test_app_shell_loads() -> None:
+def test_app_shell_lands_on_events() -> None:
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
-    assert at.title[0].value == "Competitors"
+    assert at.title[0].value == "Events"
 
 
 def test_empty_state() -> None:
@@ -77,3 +77,49 @@ def test_sources_table_and_reject(tmp_path: Path) -> None:
         repo.set_source_status(s, [source_id], SourceStatus.REJECTED)  # type: ignore[list-item]
     at.run()
     assert list(at.dataframe[0].value["Status"]) == ["⚪ Rejected"]
+
+
+EVENTS = str(Path(__file__).resolve().parents[1] / "src" / "radar" / "ui" / "pages" / "events.py")
+
+
+def test_events_page_without_competitors() -> None:
+    at = AppTest.from_file(EVENTS, default_timeout=30).run()
+    assert not at.exception
+    assert "No competitors yet" in page_text(at)
+
+
+def test_events_page_lists_changes_and_shows_detail(tmp_path: Path) -> None:
+    from radar.db.models import Change
+
+    engine = open_db(tmp_path / "data" / "radar.db")
+    with Session(engine) as s:
+        c = repo.add_competitor(s, name="Acme", domain="acme.io")
+        assert c.id is not None
+        src = repo.add_source(
+            s, competitor_id=c.id, url="https://acme.io/pricing", kind=SourceKind.PRICING,
+            method=FetchMethod.PAGE, label=SourceLabel.PRICING,
+        )  # fmt: skip
+        s.add(Change(source_id=src.id, added_text="Pro plan: $39 per month",
+                     removed_text="Pro plan: $29 per month", size=2))  # fmt: skip
+        s.commit()
+
+    at = AppTest.from_file(EVENTS, default_timeout=30).run()
+    assert not at.exception
+    df = at.dataframe[0].value
+    assert list(df["Change"]) == ["Pro plan: $39 per month"]
+    assert list(df["Source"]) == ["Pricing"]
+    assert "1 changes from 1 competitors" in page_text(at)
+    assert "Select a change" in page_text(at)
+
+    at.text_input[0].input("nothing matches this").run()
+    assert "No changes match" in page_text(at)
+
+
+def test_events_page_empty_state_offers_run_now(tmp_path: Path) -> None:
+    engine = open_db(tmp_path / "data" / "radar.db")
+    with Session(engine) as s:
+        repo.add_competitor(s, name="Acme", domain="acme.io")
+    at = AppTest.from_file(EVENTS, default_timeout=30).run()
+    assert not at.exception
+    assert "No changes yet" in page_text(at)
+    assert any(b.label == "Run now" for b in at.button)

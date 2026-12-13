@@ -18,25 +18,12 @@ from radar.ui.components.badges import (
     relative_time,
     short_date,
 )
+from radar.ui.components.labels import LABEL_NAMES
 
 SELECTED = "competitors.selected"
 ACTIVE_RUN = "competitors.active_run"
 FLASH = "competitors.flash"
 
-LABEL_NAMES = {
-    SourceLabel.CHANGELOG: "Changelog",
-    SourceLabel.BLOG: "Blog",
-    SourceLabel.PRICING: "Pricing",
-    SourceLabel.HOMEPAGE: "Homepage",
-    SourceLabel.NEWSROOM: "Newsroom",
-    SourceLabel.PARTNERS: "Partners",
-    SourceLabel.INTEGRATIONS: "Integrations",
-    SourceLabel.DOCS: "Docs",
-    SourceLabel.JOB_BOARD: "Job board",
-    SourceLabel.NEWS_SEARCH: "News search",
-    SourceLabel.NEWSLETTER: "Newsletter",
-    SourceLabel.OTHER: "Other",
-}
 ADDABLE_LABELS = [label for label in SourceLabel if label not in NOT_YET_LABELS]
 
 settings = state.settings()

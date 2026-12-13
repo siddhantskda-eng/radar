@@ -1,6 +1,6 @@
 """Radar web UI entry point: `radar ui` runs `streamlit run` on this file.
 
-Pages arrive with their build steps: Competitors (step 2), Events (3), Alerts (5),
+Pages arrive with their build steps: Competitors (step 2), Events (3, raw changes), Alerts (5),
 Profile (6), Runs (8).
 """
 
@@ -19,7 +19,10 @@ with st.sidebar:
     st.html('<p class="radar-brand">Radar</p><p class="radar-sub">Competitor alerts</p>')
 
 page = st.navigation(
-    [st.Page(PAGES / "competitors.py", title="Competitors", default=True)],
+    [
+        st.Page(PAGES / "events.py", title="Events", default=True),
+        st.Page(PAGES / "competitors.py", title="Competitors"),
+    ],
     position="sidebar",
 )
 page.run()
