@@ -61,7 +61,7 @@ flowchart TB
   M -.-> E[SMTP or email provider API]
 ```
 
-`radar serve` starts three processes in one process group: the scheduler, the link service (port 8600) and the Streamlit UI (port 8501). They share state only through the SQLite file; nothing relies on in-memory state across them. Runs can start in the scheduler process or in the UI process ("Run now"), so the one-run-at-a-time rule is a lock in the DB (see the runner). Only source adapters, the LLM client and the mailer reach the network.
+`radar serve` runs the scheduler in its own process and starts the link service (port 8600, `python -m radar links`) and the Streamlit UI (port 8501) as child processes; if a child stops, or on SIGTERM or Ctrl+C, it stops the others and exits. Without `LINK_SECRET` it starts no link service and says so. `--host 0.0.0.0` (Docker) listens on every interface. They share state only through the SQLite file; nothing relies on in-memory state across them. Runs can start in the scheduler process or in the UI process ("Run now"), so the one-run-at-a-time rule is a lock in the DB (see the runner). Only source adapters, the LLM client and the mailer reach the network.
 
 ## Repository layout
 
@@ -70,12 +70,13 @@ One package, `radar`, with layers that only import downward: `ui`, `cli`, `sched
 ```
 radar/
   pyproject.toml            # uv project, entry point: radar = radar.cli:app
-  Dockerfile  docker-compose.yml
+  Dockerfile  docker-compose.yml  .dockerignore
+  docs/deploy.md            # Docker Compose, HTTPS for email links (Caddy), keeping the UI private
   config.example.yaml       # schedule, weights, thresholds, models, limits, email
   profile.example.md        # template for the user's product profile
   .env.example              # OPENAI_API_KEY, SMTP or provider key, LINK_SECRET
   src/radar/
-    cli.py                  # Typer: init, serve, ui, links, run, stage <name>, discover, eval, demo, doctor, purge,
+    cli.py                  # Typer: init, serve, ui, links, run, runs, stage <name>, discover, eval, demo, doctor, purge,
                             #   competitor (add/list/pause/resume/remove), source (add/list/approve/reject/remove),
                             #   recipient (add/list/resend/owner/test/remove)
     labels.py               # display names and badge colours shared by the UI and emails
@@ -83,11 +84,14 @@ radar/
     enums.py                # shared enums (event types, statuses, kinds)
     logs.py                 # structlog JSON file + console setup
     settings.py             # Pydantic Settings: config.yaml + env
-    scheduler.py            # APScheduler: 5-minute tick (due sources, due digests), retention
+    __main__.py             # `python -m radar` (how `radar serve` starts its children)
+    scheduler.py            # APScheduler: 5-minute tick (due sources, due digests), retention; data/scheduler.json
     pipeline/
       __init__.py           # the service API: start_run, cancel, run_progress, add_source, approve_sources
       lock.py               # run_lock: atomic acquire, heartbeat, stale takeover
-      runner.py             # runs stages, writes run + progress rows, budget guard
+      runner.py             # runs stages, writes run + progress rows (with summed counts), budget guard
+      runs.py               # due work for the tick; run summaries, failures and month totals for the Runs page
+      retention.py          # purge: old snapshots (keeping the two newest per source) and old events
       registry.py           # ordered stage list and dependencies
     stages/
       discover.py  fetch.py  detect.py  classify.py  cluster.py  score.py  notify.py
@@ -120,7 +124,8 @@ radar/
       render.py             # Jinja2 -> HTML (inline styles) + text
       templates/            # digest.html, confirm.html, *.txt, _layout.html, _macros.html, instant.html, _text.txt
       mailer.py             # signed links, deliver + send log, default_mailer / mailer_problem
-      transport.py          # SMTP (Resend in step 8; Postmark, SES, SendGrid P1)
+      transport.py          # SMTP and Resend (Postmark, SES, SendGrid P1)
+      system.py             # owner's budget warning, once a month
       tokens.py             # signed, expiring link tokens
     links/
       app.py                # FastAPI: /c, /u, /u/one-click, /f, /m; `radar links` serves it
@@ -165,15 +170,15 @@ class Stage(Protocol):
 5. Failed items are retried twice with backoff, then marked `failed`; the run continues.
 6. Cancel sets `run.cancel_requested`; stages check it between items.
 7. Stages that need a model declare `needs_llm` (skipped without one); stages that only use one when there is one (discover, detect) declare `uses_llm`. The runner builds the LLM client if any stage declares either.
-8. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, cluster embeddings, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and the owner gets one warning email per month. Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available. A stage that mixes both kinds of work (detect) returns `budget_deferred` for an item that needed the model: the item is not recorded, the stage's other items carry on, and the stage ends `stopped_budget` with the note "… (N items wait for budget)".
+8. Budget guard: every LLM call goes through `llm/client.py`, which checks the budget before calling. If the run's cost passes `limits.max_usd_per_run`, or the month's cost passes `limits.max_usd_per_month`, all LLM calls stop (classify, cluster embeddings, score, notify summaries, and pricing extraction in detect), the run ends `stopped_budget`, and, when the monthly budget is the one spent, the owner gets one warning email per month (`mail/system.py`; `email_send` slot `budget:<YYYY-MM>`, linking to the Runs page at `email.ui_url`). Deterministic work (fetch, hashing, diffs) continues so no data is lost; the unprocessed items run when budget is available. A stage that mixes both kinds of work (detect) returns `budget_deferred` for an item that needed the model: the item is not recorded, the stage's other items carry on, and the stage ends `stopped_budget` with the note "… (N items wait for budget)".
 
 **Schedules (`scheduler.py`)**
 
 | Job | Trigger | Does |
 | --- | --- | --- |
-| `tick` | every 5 minutes | (1) Select approved sources of active competitors with `next_fetch_at <= now`; if any, start a run for those sources (fetch → notify). `next_fetch_at` is set after each fetch to `fetched_at + interval`, where interval is `schedule.high_priority_hours` (default 6) for high-priority competitors and `schedule.default_hours` (default 24) otherwise. (2) For each active recipient whose next digest time (computed from the recipient row each tick, so UI changes apply at once) has passed and who has no digest `email_send` for that slot, build and send the digest. (3) Send pending first (catch-up) digests. |
+| `tick` | every `schedule.tick_minutes` (5); the first tick runs at start | `pipeline.run_due`: if any source or digest is due, start one scheduled run (all stages) with the due sources as its `source_ids`; otherwise start nothing. (1) Due sources: approved or broken sources of active competitors with `next_fetch_at <= now` or never fetched, plus, while a confirmed recipient waits for the first digest, every source not fetched since that confirmation (so the first digest does not wait a whole interval). `next_fetch_at` is set after each fetch to `fetched_at + interval`, where interval is `schedule.high_priority_hours` (default 6) for high-priority competitors and `schedule.default_hours` (default 24) otherwise. (2) Due digests: each active recipient whose latest digest slot (computed from the recipient row each tick, so UI changes apply at once) has passed and has no `email_send` for that slot, and pending first (catch-up) digests that are ready; the run's notify stage sends them. Each tick writes `data/scheduler.json` (pid, time), which the Runs page and `radar runs` use to say whether a scheduler is running. A failing tick is logged and the scheduler carries on. |
 | `rediscover` (P1) | every 30 days | Discovery for each competitor; new sources arrive as Proposed |
-| `retention` | daily 03:00 server time | Purge snapshots older than 90 days (always keeping the latest snapshot per source, which detect compares against), events older than 2 years |
+| `retention` | daily 03:00 in `schedule.timezone` | `pipeline.purge` (also `radar purge`): snapshots older than `retention.snapshot_days` (90) and their text files, always keeping the two newest per source (detect compares the newest with the one before it); events last updated more than `retention.event_days` (730) ago, with their candidates, sources, feedback and email links. Changes, feed items and job roles stay, so nothing is reported twice |
 
 **Stage contracts**
 
@@ -335,7 +340,7 @@ score = min(100, round(100 * raw * feedback_factor))
 3. Group up to 3 events per email; generate `EmailSummary` for each event (balanced tier, else small) unless one is stored for the event's current `updated_at`. Without a model, or when the budget is spent, the event's own summary and reason are used, so the alert still goes out.
 4. Render HTML and text, send, then insert `email_send` and `email_event` rows in one transaction after the transport accepts the message. A crash before insert means at most one resend on the next run, which is detected by the provider message id when available.
 
-**Digest path** (the `notify` stage at the end of every run; the scheduler tick in step 8 runs it too; until then `radar stage notify` sends due digests):
+**Digest path** (the `notify` stage at the end of every run; the scheduler tick starts a run when a digest is due):
 
 0. Slots: `daily:<local date>` or `weekly:<local date of the digest day>` in the recipient's time zone. The latest slot whose time has passed is due if it is not before the recipient confirmed and no `email_send` row holds it. Missed slots are not backfilled: the window below covers them.
 1. Window = since the recipient's last digest, sent or skipped (or 1 day / 7 days on first scheduled send).
@@ -395,7 +400,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | `feedback` | id, recipient_id, event_id, value (+1, -1), via (email, ui), created_at | unique(recipient_id, event_id) | |
 | `email_send` | id, recipient_id, kind (instant, digest, confirm, test, system), subject, slot (e.g. `weekly:2026-12-14`, `first:<confirmed_at>`), is_first_digest, provider_message_id, status (sent, failed, bounced, skipped), sent_at | index(recipient_id, sent_at); unique(recipient_id, slot) | The slot makes a scheduled digest at most once per recipient |
 | `email_event` | email_send_id, recipient_id, event_id, kind (instant, digest) | unique(email_send_id, event_id); index(recipient_id, event_id, kind) | Never-email-twice check, for instant and digest |
-| `run`, `run_stage`, `stage_item` | trigger, params, status, cost_usd, tokens, counts, errors; `run_stage.note` explains a skipped or budget-stopped stage | index(run_id, stage) | Progress, resume and cost |
+| `run`, `run_stage`, `stage_item` | trigger, params, status, cost_usd, tokens, counts, errors; `run_stage.note` explains a skipped or budget-stopped stage; `run_stage.counts_json` sums the items' counts (`changes`, `new`, `merged`, `emails`, ...) for the Runs table | index(run_id, stage) | Progress, resume and cost |
 | `run_lock` | id (always 1), run_id, holder (process id + host), heartbeat_at | primary key(id) | One run at a time across the scheduler and UI processes |
 | `llm_call` | id, run_id, stage, model, prompt_version, input_tokens, cached_input_tokens, output_tokens, cost_usd, latency_ms, created_at | index(run_id) | Feeds Runs page costs; cached tokens are billed at a lower rate |
 
@@ -412,7 +417,7 @@ One SQLite file, `data/radar.db`, WAL mode. SQLModel tables; schema changes via 
 | Competitors | card grid (`st.columns`), sources `st.data_editor` with status select | `repo.competitors()`, `repo.set_source_status`, `pipeline.discover([id])`, `pipeline.start_run("manual", [id])` |
 | Alerts | recipient table with owner, sliders, segmented controls, test buttons, sent-email table | `repo.update_recipient`, `repo.set_owner`, `notify.send_test(kind)`, `repo.email_history()` |
 | Profile | `st.text_area`, versions list, weight controls | `profile.store.save`, `restore`; `repo.set_weights` |
-| Runs | metrics, runs table, live progress with `st.fragment(run_every=1)`, Run now and Cancel | `pipeline.start_run("manual")`, `repo.run_progress(run_id)`, `pipeline.cancel(run_id)` |
+| Runs | metrics (next check, month cost of budget, emails this month), budget-spent warning, scheduler-not-running note, live stage progress with `st.fragment(run_every=1)`, Run now and Cancel, runs table with row selection, per-stage counts and failed items | `pipeline.month_totals`, `pipeline.next_fetch_at`, `pipeline.start_run("manual")`, `pipeline.run_summary`, `pipeline.recent_runs`, `pipeline.run_failures`, `pipeline.cancel(run_id)` |
 
 Background runs follow Scout: a daemon thread with its own event loop; progress lives in the DB, so reopening the tab shows the live run. A run started from the UI takes the same DB run lock as scheduled runs; if Streamlit restarts mid-run, the heartbeat stops and the next run resumes from `stage_item`.
 
@@ -439,6 +444,7 @@ email:
   from: "alerts@your-domain.com"
   sender: {name: <your name>, contact: <email or site>, postal_address: <address for email footer>}
   public_base_url: "http://localhost:8600"
+  ui_url: "http://localhost:8501"   # where system emails link to the UI
   dkim_selector: null        # lets `radar doctor` check DKIM
   smtp: {host: "", port: 587, username: "", starttls: true}
 ```

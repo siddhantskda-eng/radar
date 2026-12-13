@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -221,6 +229,7 @@ class EmailConfig(_Section):
     from_address: str = Field("alerts@your-domain.com", alias="from")
     sender: SenderConfig = Field(default_factory=SenderConfig)
     public_base_url: str = "http://localhost:8600"
+    ui_url: str = "http://localhost:8501"  # the web UI, for links in system emails
     dkim_selector: str | None = None
     smtp: SmtpConfig = Field(default_factory=SmtpConfig)
 
@@ -231,11 +240,11 @@ class EmailConfig(_Section):
             raise ValueError(f"email.from is not an email address: {v!r}")
         return v
 
-    @field_validator("public_base_url")
+    @field_validator("public_base_url", "ui_url")
     @classmethod
-    def _http_url(cls, v: str) -> str:
+    def _http_url(cls, v: str, info: ValidationInfo) -> str:
         if not v.startswith(("http://", "https://")):
-            raise ValueError("email.public_base_url must start with http:// or https://")
+            raise ValueError(f"email.{info.field_name} must start with http:// or https://")
         return v.rstrip("/")
 
     @property

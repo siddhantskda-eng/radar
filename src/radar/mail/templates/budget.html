@@ -1,0 +1,8 @@
+{% extends "_layout.html" %}
+{% block label %}Budget warning{% endblock %}
+{% block preheader %}Radar stopped AI work until next month or a higher budget.{% endblock %}
+{% block body %}
+<p style="margin:0 0 12px 0;">Radar spent USD {{ "%.2f"|format(c.month_cost) }} of its USD {{ "%.2f"|format(c.budget) }} OpenAI budget for {{ c.month_label }}, so it stopped classifying, scoring and summarizing. Sources are still checked and changes are kept; they are processed when there is budget again (next month, or after you raise <code>limits.max_usd_per_month</code>).</p>
+<p style="margin:20px 0 0 0;"><a href="{{ c.runs_url }}" style="color:#3A4FD6;font-weight:700;">Open the Runs page</a></p>
+{% endblock %}
+{% block footer %}You get this because you are Radar's owner. Sent by {{ c.sender_name }}{% if c.sender_contact %} &middot; {{ c.sender_contact }}{% endif %}{% if c.postal_address %} &middot; {{ c.postal_address }}{% endif %}{% endblock %}

@@ -1,0 +1,7 @@
+Radar spent USD {{ "%.2f"|format(c.month_cost) }} of its USD {{ "%.2f"|format(c.budget) }} OpenAI budget for {{ c.month_label }}, so it stopped classifying, scoring and summarizing. Sources are still checked and changes are kept; they are processed when there is budget again (next month, or after you raise limits.max_usd_per_month).
+
+Runs page: {{ c.runs_url }}
+
+--
+You get this because you are Radar's owner. Sent by {{ c.sender_name }}{% if c.sender_contact %} - {{ c.sender_contact }}{% endif %}{% if c.postal_address %} - {{ c.postal_address }}{% endif %}
+

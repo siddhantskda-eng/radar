@@ -20,8 +20,9 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
+from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -35,6 +36,7 @@ from radar.db.types import utcnow
 from radar.enums import ItemStatus, RunStatus
 from radar.llm.client import LLM, BudgetExceeded, LLMFactory, default_llm
 from radar.mail.mailer import MailerFactory, default_mailer, mailer_problem
+from radar.mail.system import send_budget_warning
 from radar.pipeline import lock
 from radar.settings import Settings
 from radar.sources.web.fetcher import Fetcher
@@ -66,6 +68,7 @@ class _Progress:
     budget_note: str | None = None  # the stage stopped starting items
     deferred: int = 0  # items left pending because their LLM step had no budget
     deferred_note: str | None = None
+    counts: Counter[str] = field(default_factory=Counter)  # summed StageResult.counts
 
 
 class Runner:
@@ -104,7 +107,19 @@ class Runner:
             heartbeat.cancel()
             self._finish(run_id, status, error)
             lock.release(self.engine, run_id)
+        if status is RunStatus.STOPPED_BUDGET:
+            await self._warn_budget()
         return status
+
+    async def _warn_budget(self) -> None:
+        """Tell the owner, once a month, that the monthly budget is spent. Never fails
+        the run: a warning that cannot be sent is logged and tried after the next stop."""
+        try:
+            mailer = self.mailer_factory(self.settings)
+            if mailer is not None:
+                await send_budget_warning(self.engine, self.settings, mailer)
+        except Exception as exc:
+            log.warning("budget_warning_failed", error=f"{exc.__class__.__name__}: {exc}")
 
     async def _execute_stages(self, run_id: int) -> RunStatus:
         any_failed = False
@@ -209,6 +224,8 @@ class Runner:
                     return
                 ok = result is not None and result.ok
                 self._record_item(ctx.run_id, stage, key, ok, attempts, error)
+                if result is not None:
+                    progress.counts.update(result.counts)
                 if ok:
                     progress.done += 1
                 else:
@@ -242,7 +259,16 @@ class Runner:
         else:
             final = RunStatus.PARTIAL if progress.failed else RunStatus.DONE
         self._update_stage_row(stage_row_id, progress, status=final, note=progress.budget_note)
-        log.info("stage_finished", run_id=ctx.run_id, stage=stage.name, **progress.__dict__)
+        log.info(
+            "stage_finished",
+            run_id=ctx.run_id,
+            stage=stage.name,
+            total=progress.total,
+            done=progress.done,
+            failed=progress.failed,
+            deferred=progress.deferred,
+            counts=dict(progress.counts),
+        )
         return progress
 
     async def _process_with_retries(
@@ -285,6 +311,7 @@ class Runner:
             if row is None:
                 row = RunStage(run_id=run_id, stage=stage)
             row.total, row.done, row.failed = total, 0, 0
+            row.counts_json = "{}"
             row.note = None
             row.status = RunStatus.RUNNING
             row.started_at = self.now()
@@ -311,6 +338,7 @@ class Runner:
             if row is None:
                 return
             row.done, row.failed = progress.done, progress.failed
+            row.counts_json = json.dumps(dict(sorted(progress.counts.items())))
             if note is not None:
                 row.note = note
             if status is not None:

@@ -450,6 +450,7 @@ class RunStage(SQLModel, table=True):
     done: int = 0
     failed: int = 0
     note: str | None = None
+    counts_json: str = "{}"  # summed StageResult.counts, e.g. {"changes": 3}
     started_at: datetime = _ts()
     finished_at: datetime | None = _ts_opt()
 

@@ -1,15 +1,17 @@
 """Command line: `radar <command>`.
 
-Available: init, doctor, run, stage, discover, ui, links, competitor, source, recipient,
-version. The other commands in ARCHITECTURE.md (serve, eval, demo, purge) arrive with the
-steps that build them.
+Available: init, doctor, serve, run, runs, stage, discover, purge, ui, links, competitor,
+source, recipient, version. `eval` and `demo` arrive with step 9.
 """
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import time
+from datetime import timedelta
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated
@@ -19,9 +21,10 @@ from pydantic import ValidationError
 from sqlalchemy import Engine
 from sqlmodel import Session
 
-from radar import __version__, pipeline
+from radar import __version__, pipeline, scheduler
 from radar.db import repo
 from radar.db.session import current_revision, make_engine, migrate, open_db
+from radar.db.types import utcnow
 from radar.doctor import Status, load_context, run_checks
 from radar.enums import (
     CompetitorStatus,
@@ -36,7 +39,7 @@ from radar.logs import configure_logging
 from radar.mail.mailer import MailerNotConfigured
 from radar.mail.transport import TransportError
 from radar.pipeline.registry import stage_named
-from radar.settings import CONFIG_PATH_ENV, Settings
+from radar.settings import CONFIG_PATH_ENV, Secrets, Settings
 from radar.stages import notify
 
 app = typer.Typer(
@@ -259,19 +262,147 @@ def _report_run(engine: Engine, run_id: int) -> None:
         raise typer.Exit(1)
 
 
+def _ui_args(port: int, host: str) -> list[str]:
+    args = [sys.executable, "-m", "streamlit", "run", str(UI_SCRIPT)]
+    args += ["--server.port", str(port), "--server.address", host]
+    args += ["--server.headless", "true", "--browser.gatherUsageStats", "false"]
+    for key, value in UI_THEME.items():
+        args += [f"--{key}", value]
+    return args
+
+
 @app.command()
 def ui(
     port: Annotated[int, typer.Option(help="Port for the web UI.")] = 8501,
+    host: Annotated[str, typer.Option(help="Interface to listen on.")] = "localhost",
 ) -> None:
     """Open the web UI (Streamlit) on localhost."""
     settings = _load_settings()
     _open(settings).dispose()  # migrate before the UI starts
-    args = [sys.executable, "-m", "streamlit", "run", str(UI_SCRIPT)]
-    args += ["--server.port", str(port), "--server.address", "localhost"]
-    args += ["--browser.gatherUsageStats", "false"]
-    for key, value in UI_THEME.items():
-        args += [f"--{key}", value]
-    raise typer.Exit(subprocess.call(args))
+    raise typer.Exit(subprocess.call(_ui_args(port, host)))
+
+
+@app.command()
+def serve(
+    host: Annotated[
+        str, typer.Option(help="Interface for the UI and link service (0.0.0.0 in Docker).")
+    ] = "127.0.0.1",
+    ui_port: Annotated[int, typer.Option(help="Port for the web UI.")] = 8501,
+    links_port: Annotated[int, typer.Option(help="Port for the link service.")] = 8600,
+    no_ui: Annotated[bool, typer.Option("--no-ui", help="Do not start the web UI.")] = False,
+) -> None:
+    """Run Radar: the scheduler, the link service and the web UI, until stopped."""
+    settings = _load_settings()
+    engine = _open(settings)  # migrate once, before the children start
+    links_cmd = [sys.executable, "-m", "radar", "links", "--host", host]
+    commands: dict[str, list[str]] = {}
+    if Secrets().link_secret is None:
+        typer.secho("LINK_SECRET is not set in .env: not starting the link service, so links "
+                    "in emails will not work.", fg=typer.colors.YELLOW, err=True)  # fmt: skip
+    else:
+        commands["link service"] = [*links_cmd, "--port", str(links_port)]
+    if not no_ui:
+        commands["web UI"] = _ui_args(ui_port, host)
+    children = {name: subprocess.Popen(cmd) for name, cmd in commands.items()}
+
+    def stop(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    sched = scheduler.build(engine, settings, blocking=False)
+    sched.start()
+    every = settings.schedule.tick_minutes
+    typer.echo(f"Scheduler: checking for due sources and digests every {every} minutes")
+    if "link service" in commands:
+        typer.echo(f"Link service on http://{host}:{links_port}")
+    if not no_ui:
+        typer.echo(f"Web UI on http://{host}:{ui_port}")
+    code = 0
+    try:
+        while True:
+            exited = [(n, p.returncode) for n, p in children.items() if p.poll() is not None]
+            if exited:
+                name, rc = exited[0]
+                typer.secho(f"The {name} stopped (exit code {rc}); stopping Radar.",
+                            fg=typer.colors.RED, err=True)  # fmt: skip
+                code = 1
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        typer.echo("Stopping Radar…")
+    finally:
+        sched.shutdown(wait=False)
+        for p in children.values():
+            if p.poll() is None:
+                p.terminate()
+        for p in children.values():
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    raise typer.Exit(code)
+
+
+@app.command()
+def purge() -> None:
+    """Apply retention now: delete old snapshots and events (the scheduler does this daily)."""
+    settings = _load_settings()
+    engine = _open(settings)
+    done = pipeline.purge(engine, settings, utcnow())
+    r = settings.retention
+    typer.echo(
+        f"Deleted {done.snapshots} snapshots older than {r.snapshot_days} days "
+        f"({done.files} files) and {done.events} events older than {r.event_days} days."
+    )
+
+
+RUN_STATUS = {
+    RunStatus.RUNNING: "running",
+    RunStatus.DONE: "done",
+    RunStatus.PARTIAL: "partial",
+    RunStatus.FAILED: "failed",
+    RunStatus.CANCELLED: "cancelled",
+    RunStatus.STOPPED_BUDGET: "stopped: budget",
+    RunStatus.INTERRUPTED: "interrupted",
+    RunStatus.SKIPPED: "skipped",
+}
+
+
+def _duration(d: timedelta | None) -> str:
+    if d is None:
+        return "-"
+    seconds = int(d.total_seconds())
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+@app.command()
+def runs(
+    limit: Annotated[int, typer.Option("--limit", "-n", help="How many runs to list.")] = 15,
+) -> None:
+    """List recent runs with what they did, and this month's cost."""
+    settings = _load_settings()
+    engine = _open(settings)
+    now = utcnow()
+    totals = pipeline.month_totals(engine, settings.limits.max_usd_per_month, now)
+    typer.echo(f"This month: OpenAI ${totals.cost_usd:.2f} of ${totals.budget_usd:.2f}, "
+               f"{totals.emails_sent} emails sent")  # fmt: skip
+    if not scheduler.is_running(settings, now):
+        typer.echo("The scheduler is not running (start it with `radar serve`).")
+    rows = pipeline.recent_runs(engine, limit)
+    if not rows:
+        typer.echo("No runs yet.")
+        return
+    typer.echo(
+        f"{'id':>5}  {'started (UTC)':<16} {'trigger':<9} {'took':>7} {'fetched':>7} "
+        f"{'changes':>7} {'events':>7} {'emails':>6} {'cost':>7}  status"
+    )
+    for r in rows:
+        events = f"{r.events_new}/{r.events_merged}"
+        typer.echo(
+            f"{r.run.id:>5}  {r.run.started_at:%Y-%m-%d %H:%M} {r.run.trigger.value:<9} "
+            f"{_duration(r.duration):>7} {r.sources_fetched:>7} {r.changes:>7} {events:>7} "
+            f"{r.emails:>6} {r.run.cost_usd:>7.4f}  {RUN_STATUS.get(r.run.status, r.run.status)}"
+        )
 
 
 @app.command()

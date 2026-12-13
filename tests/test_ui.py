@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 from sqlmodel import Session, select
 from streamlit.testing.v1 import AppTest
 
 from radar.db import repo
-from radar.db.models import Run
+from radar.db.models import LLMCall, Run, RunStage, StageItem
 from radar.db.session import open_db
-from radar.enums import FetchMethod, RunTrigger, SourceKind, SourceLabel, SourceStatus
+from radar.db.types import utcnow
+from radar.enums import (
+    FetchMethod,
+    ItemStatus,
+    RunStatus,
+    RunTrigger,
+    SourceKind,
+    SourceLabel,
+    SourceStatus,
+)
 
 PAGE = str(
     Path(__file__).resolve().parents[1] / "src" / "radar" / "ui" / "pages" / "competitors.py"
@@ -403,3 +413,71 @@ def test_find_more_sources_button_and_discovery_progress(tmp_path: Path) -> None
     assert not at.exception
     assert "Looking for sources on acme.io…" in page_text(at)
     assert next(b for b in at.button if b.label == "Find more sources").disabled
+
+
+RUNS = str(Path(__file__).resolve().parents[1] / "src" / "radar" / "ui" / "pages" / "runs.py")
+
+
+def test_runs_page_empty() -> None:
+    at = AppTest.from_file(RUNS, default_timeout=30).run()
+    assert not at.exception
+    assert at.title[0].value == "Runs"
+    assert "No runs yet" in page_text(at)
+    assert "The scheduler is not running" in page_text(at)
+    assert [m.value for m in at.metric] == ["No sources", "USD 0.00", "0"]
+    assert any(b.label == "Run now" for b in at.button)
+
+
+def test_runs_page_table_details_and_budget(tmp_path: Path) -> None:
+    engine = open_db(tmp_path / "data" / "radar.db")
+    now = utcnow()
+    with Session(engine) as s:
+        c = repo.add_competitor(s, name="Acme", domain="acme.io")
+        assert c.id is not None
+        src = repo.add_source(s, competitor_id=c.id, url="https://acme.io/changelog",
+                              kind=SourceKind.PAGE, method=FetchMethod.PAGE,
+                              label=SourceLabel.CHANGELOG)  # fmt: skip
+        run = Run(trigger=RunTrigger.SCHEDULED, status=RunStatus.STOPPED_BUDGET,
+                  started_at=now - timedelta(minutes=3), finished_at=now,
+                  cost_usd=0.0123)  # fmt: skip
+        s.add(run)
+        s.flush()
+        assert run.id is not None
+        s.add(RunStage(run_id=run.id, stage="discover", status=RunStatus.DONE))
+        s.add(RunStage(run_id=run.id, stage="fetch", status=RunStatus.PARTIAL, total=2,
+                       done=1, failed=1, counts_json='{"snapshots": 1}'))  # fmt: skip
+        s.add(RunStage(run_id=run.id, stage="detect", status=RunStatus.DONE, total=1, done=1,
+                       counts_json='{"changes": 1}'))  # fmt: skip
+        s.add(RunStage(run_id=run.id, stage="classify", status=RunStatus.SKIPPED,
+                       note="Stopped: this month's OpenAI cost is $26.00"))  # fmt: skip
+        s.add(StageItem(run_id=run.id, stage="fetch", stage_version="1",
+                        item_key=f"{src.id}:{run.id}", status=ItemStatus.FAILED,
+                        error="HTTP 503"))  # fmt: skip
+        s.add(LLMCall(stage="classify", model="m", prompt_version="v", cost_usd=26.0))
+        s.commit()
+        run_id = run.id
+
+    at = AppTest.from_file(RUNS, default_timeout=30).run()
+    assert not at.exception
+    assert "budget (USD 25.00) is spent" in at.warning[0].value
+    assert at.metric[0].value == "Due now"
+    [table] = at.dataframe
+    row = table.value.iloc[0]
+    assert (row["Trigger"], row["Duration"], row["Sources fetched"], row["Changes"]) == (
+        "Scheduled",
+        "3m 00s",
+        1,
+        1,
+    )
+    assert row["Status"].endswith("Stopped: budget")
+
+    at.session_state["runs.selected"] = run_id  # AppTest can't click a dataframe row
+    at.run()
+    text = page_text(at)
+    assert f"Run {run_id}" in [h.value for h in at.subheader]
+    assert "**Fetch** 1/2, 1 failed" in text and "Discover" not in text
+    assert "Stopped: this month's OpenAI cost is $26.00" in text
+    assert "changes 1" in text
+    failures = at.dataframe[1].value
+    assert list(failures["Item"]) == ["https://acme.io/changelog"]
+    assert list(failures["Error"]) == ["HTTP 503"]

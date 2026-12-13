@@ -195,7 +195,7 @@ class DetectStage:
             size=len(added) + len(removed),
             detected_at=ctx.now(),
         )
-        return self._save(session, change, pair.source, counts={"pricing_changes": 1})
+        return self._save(session, change, pair.source, counts={"changes": 1, "pricing_changes": 1})
 
     def _load_pair(self, session: Session, snapshot_id: int) -> _Snapshots | None:
         after = session.get(Snapshot, snapshot_id)
@@ -283,7 +283,9 @@ class DetectStage:
             source.last_change_at = change.detected_at
             session.add(source)
             session.commit()
-        return StageResult(counts={"roles_opened": len(opened), "roles_closed": len(closed)})
+        return StageResult(
+            counts={"changes": 1, "roles_opened": len(opened), "roles_closed": len(closed)}
+        )
 
     # --- shared -----------------------------------------------------------------------------
 

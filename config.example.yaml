@@ -65,6 +65,7 @@ email:
     contact: "you@your-domain.com"
     postal_address: "Street, City, Country"
   public_base_url: "http://localhost:8600"
+  ui_url: "http://localhost:8501"   # the web UI; the budget warning email links to its Runs page
   dkim_selector: null        # e.g. "resend" or "google"; lets `radar doctor` check DKIM
   smtp:
     host: "smtp.your-provider.com"

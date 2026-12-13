@@ -27,7 +27,20 @@ from radar.mail.render import render_digest, render_instant
 from radar.mail.transport import TransportError
 from radar.pipeline import lock
 from radar.pipeline.registry import default_stages, stage_named
+from radar.pipeline.retention import Purged, purge
 from radar.pipeline.runner import FetcherFactory, Runner, default_fetcher
+from radar.pipeline.runs import (
+    DueWork,
+    ItemFailure,
+    MonthTotals,
+    RunSummary,
+    due_work,
+    month_totals,
+    next_fetch_at,
+    recent_runs,
+    run_failures,
+    run_summary,
+)
 from radar.profile import store as profile_store
 from radar.settings import Settings
 from radar.sources.inspect import Inspection, SourceRejected, inspect_url
@@ -37,8 +50,13 @@ from radar.stages.base import Stage
 TEST_DIGEST_DAYS = 30
 
 __all__ = [
+    "DueWork",
+    "ItemFailure",
+    "MonthTotals",
+    "Purged",
     "RecipientAdded",
     "RunProgress",
+    "RunSummary",
     "SourceRejected",
     "add_recipient",
     "add_source",
@@ -46,9 +64,17 @@ __all__ = [
     "cancel",
     "discover",
     "discovering",
+    "due_work",
     "latest_run",
+    "month_totals",
+    "next_fetch_at",
+    "purge",
+    "recent_runs",
     "resend_confirmation",
+    "run_due",
+    "run_failures",
     "run_progress",
+    "run_summary",
     "send_test_digest",
     "send_test_instant",
     "start_run",
@@ -119,6 +145,37 @@ def start_run(
     else:
         asyncio.run(runner.execute(run_id))
     return run_id
+
+
+def run_due(
+    engine: Engine,
+    settings: Settings,
+    *,
+    background: bool = True,
+    fetcher_factory: FetcherFactory = default_fetcher,
+    llm_factory: LLMFactory = default_llm,
+    mailer_factory: MailerFactory = default_mailer,
+    now: Callable[[], datetime] = utcnow,
+) -> int | None:
+    """The scheduler tick: start a scheduled run when sources or digests are due.
+
+    Returns the run id, or None when nothing is due or another run holds the lock (due
+    sources then stay due, so the next tick picks them up and no cycle is lost).
+    """
+    work = due_work(engine, now())
+    if not work.any:
+        return None
+    return start_run(
+        engine,
+        settings,
+        trigger=RunTrigger.SCHEDULED,
+        source_ids=work.source_ids,
+        background=background,
+        fetcher_factory=fetcher_factory,
+        llm_factory=llm_factory,
+        mailer_factory=mailer_factory,
+        now=now,
+    )
 
 
 def discover(

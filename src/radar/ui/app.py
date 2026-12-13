@@ -1,7 +1,6 @@
 """Radar web UI entry point: `radar ui` runs `streamlit run` on this file.
 
-Pages arrive with their build steps: Competitors (step 2), Events (3, on events from 6),
-Alerts (5), Profile (6), Runs (8).
+Pages: Events, Competitors, Alerts, Profile and Runs (DESIGN.md).
 """
 
 from pathlib import Path
@@ -24,6 +23,7 @@ page = st.navigation(
         st.Page(PAGES / "competitors.py", title="Competitors"),
         st.Page(PAGES / "alerts.py", title="Alerts"),
         st.Page(PAGES / "profile.py", title="Profile"),
+        st.Page(PAGES / "runs.py", title="Runs"),
     ],
     position="sidebar",
 )

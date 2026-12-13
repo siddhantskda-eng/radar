@@ -1,4 +1,4 @@
-"""Email transports (ARCHITECTURE.md, "Transport"). SMTP in this step; Resend in step 8.
+"""Email transports (ARCHITECTURE.md, "Transport"): SMTP and the Resend HTTP API.
 
 Headers follow the design: `From: "<sender> via Radar" <email.from>`, `Reply-To` the
 sender contact when it is an address, a `Message-ID` on the sending domain, and the
@@ -14,6 +14,8 @@ from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import format_datetime, formataddr, make_msgid
 from typing import Protocol
+
+import httpx
 
 from radar.db.types import utcnow
 from radar.settings import Secrets, Settings
@@ -51,22 +53,38 @@ class Transport(Protocol):
     async def send(self, msg: OutgoingEmail) -> SendResult: ...
 
 
-def build_message(settings: Settings, msg: OutgoingEmail) -> EmailMessage:
+def from_header(settings: Settings) -> str:
     email = settings.email
-    domain = email.from_address.rsplit("@", 1)[1]
+    return formataddr((f"{email.sender.name} via Radar", email.from_address))
+
+
+def reply_to(settings: Settings) -> str | None:
+    contact = settings.email.sender.contact or ""
+    return contact if EMAIL_RE.fullmatch(contact) else None
+
+
+def extra_headers(msg: OutgoingEmail) -> dict[str, str]:
+    """Headers both transports add: one-click unsubscribe, Auto-Submitted, the caller's."""
+    headers: dict[str, str] = {}
+    if msg.unsubscribe_url:
+        headers["List-Unsubscribe"] = f"<{msg.unsubscribe_url}>"
+        headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    headers["Auto-Submitted"] = "auto-generated"
+    headers.update(msg.headers)
+    return headers
+
+
+def build_message(settings: Settings, msg: OutgoingEmail) -> EmailMessage:
+    domain = settings.email.from_address.rsplit("@", 1)[1]
     m = EmailMessage(policy=POLICY)
-    m["From"] = formataddr((f"{email.sender.name} via Radar", email.from_address))
+    m["From"] = from_header(settings)
     m["To"] = msg.to
     m["Subject"] = msg.subject
     m["Date"] = format_datetime(utcnow())
     m["Message-ID"] = make_msgid(idstring="radar", domain=domain)
-    if EMAIL_RE.fullmatch(email.sender.contact or ""):
-        m["Reply-To"] = email.sender.contact
-    if msg.unsubscribe_url:
-        m["List-Unsubscribe"] = f"<{msg.unsubscribe_url}>"
-        m["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
-    m["Auto-Submitted"] = "auto-generated"
-    for name, value in msg.headers.items():
+    if (address := reply_to(settings)) is not None:
+        m["Reply-To"] = address
+    for name, value in extra_headers(msg).items():
         m[name] = value
     m.set_content(msg.text)
     m.add_alternative(msg.html, subtype="html")
@@ -107,11 +125,77 @@ class SmtpTransport:
         return SendResult(accepted=True, provider_message_id=message["Message-ID"])
 
 
+RESEND_URL = "https://api.resend.com/emails"
+
+
+class ResendTransport:
+    """Resend's HTTP API. Resend sets the Message-ID; its email id is kept as the provider
+    message id. Any answer but 2xx raises TransportError, so the send is retried."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        api_key: str,
+        *,
+        timeout: float = 30,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.settings = settings
+        self.api_key = api_key
+        self.timeout = timeout
+        self.http_transport = http_transport
+
+    def payload(self, msg: OutgoingEmail) -> dict[str, object]:
+        body: dict[str, object] = {
+            "from": from_header(self.settings),
+            "to": [msg.to],
+            "subject": msg.subject,
+            "html": msg.html,
+            "text": msg.text,
+            "headers": extra_headers(msg),
+        }
+        if (address := reply_to(self.settings)) is not None:
+            body["reply_to"] = address
+        return body
+
+    async def send(self, msg: OutgoingEmail) -> SendResult:
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, transport=self.http_transport
+            ) as client:
+                response = await client.post(
+                    RESEND_URL,
+                    json=self.payload(msg),
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+        except httpx.HTTPError as exc:
+            raise TransportError(f"Resend: {exc.__class__.__name__}: {exc}") from exc
+        if response.status_code >= 300:
+            raise TransportError(f"Resend: HTTP {response.status_code}: {_resend_error(response)}")
+        try:
+            message_id = str(response.json().get("id") or "") or None
+        except ValueError:
+            message_id = None
+        return SendResult(accepted=True, provider_message_id=message_id)
+
+
+def _resend_error(response: httpx.Response) -> str:
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text[:200]
+    if isinstance(data, dict):
+        return str(data.get("message") or data.get("name") or data)[:200]
+    return str(data)[:200]
+
+
 def transport_problem(settings: Settings) -> str | None:
     """Why email cannot be sent with this config, or None if it can."""
     email = settings.email
     if email.transport == "resend":
-        return "the Resend transport arrives in a later build step; use email.transport: smtp"
+        if Secrets().resend_api_key is None:
+            return "RESEND_API_KEY is not set in .env"
+        return None
     if not email.smtp.host:
         return "email.smtp.host is not set in config.yaml"
     if email.smtp.username and Secrets().smtp_password is None:
@@ -122,5 +206,9 @@ def transport_problem(settings: Settings) -> str | None:
 def default_transport(settings: Settings) -> Transport | None:
     if transport_problem(settings) is not None:
         return None
-    password = Secrets().smtp_password
+    secrets = Secrets()
+    if settings.email.transport == "resend":
+        assert secrets.resend_api_key is not None
+        return ResendTransport(settings, secrets.resend_api_key.get_secret_value())
+    password = secrets.smtp_password
     return SmtpTransport(settings, password.get_secret_value() if password else None)

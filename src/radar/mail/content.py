@@ -102,3 +102,14 @@ class InstantContent:
     @property
     def event_ids(self) -> list[int]:
         return [e.event_id for e in self.events]
+
+
+@dataclass(frozen=True)
+class BudgetWarningContent:
+    month_cost: float
+    budget: float
+    month_label: str  # "December 2026"
+    runs_url: str
+    sender_name: str
+    sender_contact: str
+    postal_address: str

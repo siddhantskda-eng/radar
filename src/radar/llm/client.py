@@ -18,7 +18,7 @@ import json
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
@@ -57,6 +57,21 @@ class LLMError(Exception):
 
 class LLMNotConfigured(LLMError):
     """No API key, or no model set for the tier."""
+
+
+def month_start(now: datetime) -> datetime:
+    """The 1st of the month (UTC) that `now` falls in: the monthly budget's start."""
+    return now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def month_cost(session: Session, now: datetime) -> float:
+    """OpenAI cost since the 1st of the month (UTC)."""
+    total = session.exec(
+        select(func.coalesce(func.sum(LLMCall.cost_usd), 0.0)).where(
+            LLMCall.created_at >= month_start(now)
+        )
+    ).one()
+    return float(total)
 
 
 class BudgetExceeded(LLMError):
@@ -395,13 +410,7 @@ class LLM:
             )
 
     def month_cost(self, session: Session) -> float:
-        start = self.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        total = session.exec(
-            select(func.coalesce(func.sum(LLMCall.cost_usd), 0.0)).where(
-                LLMCall.created_at >= start
-            )
-        ).one()
-        return float(total)
+        return month_cost(session, self.now())
 
     def cost(self, model: str, usage: Usage) -> float:
         price = self.settings.prices_usd_per_1m_tokens.get(model)

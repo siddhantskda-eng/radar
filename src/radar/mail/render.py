@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
 from radar.labels import TYPE_COLORS, TYPE_LABELS
-from radar.mail.content import ConfirmContent, DigestContent, InstantContent
+from radar.mail.content import (
+    BudgetWarningContent,
+    ConfirmContent,
+    DigestContent,
+    InstantContent,
+)
 
 EN_DASH = "\u2013"
 
@@ -94,4 +99,14 @@ def render_instant(content: InstantContent) -> Rendered:
         subject=subject,
         html=_ENV.get_template("instant.html").render(**data),
         text=_ENV.get_template("instant.txt").render(**data),
+    )
+
+
+def render_budget_warning(content: BudgetWarningContent) -> Rendered:
+    subject = "[Radar] Monthly AI budget reached"
+    data = {"c": content, "subject": subject}
+    return Rendered(
+        subject=subject,
+        html=_ENV.get_template("budget.html").render(**data),
+        text=_ENV.get_template("budget.txt").render(**data),
     )

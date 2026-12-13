@@ -1,0 +1,15 @@
+# docker compose up -d   (see docs/deploy.md)
+services:
+  radar:
+    build: .
+    image: radar:latest
+    restart: unless-stopped
+    env_file: .env                      # OPENAI_API_KEY, LINK_SECRET, SMTP_PASSWORD or RESEND_API_KEY
+    volumes:
+      - ./data:/app/data                # database, profile, snapshots, logs
+      - ./config.yaml:/app/config.yaml:ro
+    ports:
+      # Both bound to this machine only. Put the link service behind HTTPS (docs/deploy.md);
+      # keep the web UI private (SSH tunnel, VPN or basic auth at the proxy).
+      - "127.0.0.1:8501:8501"
+      - "127.0.0.1:8600:8600"
