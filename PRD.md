@@ -260,4 +260,4 @@ The scope is ambitious for 6 part-time weeks; if it slips, cut from the end of m
 | Cost grows with many competitors | Rules before LLM, small models by default, budget caps |
 | Tool used to track individuals | Company-only data model; acceptable-use policy |
 
-**Open questions:** default schedule (6 hours vs daily); whether to host a public demo instance; email provider default (SMTP vs Resend); product name and repo name; legal review before launch; whether Google's terms permit automated use of Google News RSS; whether the job-board connectors stay a copy of Scout's or become a shared package.
+**Open questions:** default schedule (6 hours vs daily); whether to host a public demo instance; email provider default (SMTP vs Resend); product name and repo name; legal review before launch; whether Google's terms permit automated use of Google News RSS (its robots.txt disallows `/rss/search`, so Radar does not use it; an allowed news source is needed for the partnership, funding and expansion coverage); whether the job-board connectors stay a copy of Scout's or become a shared package.

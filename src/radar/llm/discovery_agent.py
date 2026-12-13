@@ -88,9 +88,9 @@ async def discover(
             result.used_agent = True
     if not result.used_agent:
         chosen = fallback(found)
-    result.proposals = chosen[: settings.discovery.max_proposals] + always_added(
-        found, name, settings
-    )
+    extra, notes = await always_added(fetcher, found, name, settings)
+    result.proposals = chosen[: settings.discovery.max_proposals] + extra
+    result.notes += notes
     return result
 
 
@@ -319,20 +319,29 @@ def section_feed(found: Candidates, page: cand.Candidate) -> str | None:
     return None
 
 
-def always_added(found: Candidates, name: str, settings: Settings) -> list[Proposal]:
-    """Job boards found in code and the Google News search: never left to the model."""
+async def always_added(
+    fetcher: Fetcher, found: Candidates, name: str, settings: Settings
+) -> tuple[list[Proposal], list[str]]:
+    """Job boards found in code (already verified through their API) and the Google News
+    search, never left to the model. The news search is proposed only when robots.txt
+    allows it, like every other source; otherwise a note says why it is missing."""
     out = [
         Proposal(board.url, SourceKind.JOBS, FetchMethod.API, SourceLabel.JOB_BOARD,
                  f"{board.label} linked from the site ({count} open roles)")
         for board, count in found.boards
     ]  # fmt: skip
-    out.append(
-        Proposal(
-            news.search_url(name, settings.news),
-            SourceKind.NEWS,
-            FetchMethod.RSS,
-            SourceLabel.NEWS_SEARCH,
-            f'Google News search for "{name}" (third-party coverage)',
+    notes: list[str] = []
+    url = news.search_url(name, settings.news)
+    if await fetcher.allowed(url):
+        out.append(
+            Proposal(
+                url,
+                SourceKind.NEWS,
+                FetchMethod.RSS,
+                SourceLabel.NEWS_SEARCH,
+                f'Google News search for "{name}" (third-party coverage)',
+            )
         )
-    )
-    return out
+    else:
+        notes.append(f"No Google News search: {news.NEWS_HOST}'s robots.txt does not allow it")
+    return out, notes

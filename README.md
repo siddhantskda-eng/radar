@@ -31,7 +31,7 @@ flowchart LR
     S1[Fetch] --> S2[Detect] --> S3[Classify] --> S4[Cluster] --> S5[Score] --> S6[Notify]
   end
   P --> DB[(SQLite)]
-  S1 -.-> W[Competitor sites, RSS,<br/>Greenhouse, Lever, Google News]
+  S1 -.-> W[Competitor sites, RSS,<br/>Greenhouse, Lever]
   S3 & S4 & S5 -.-> O[OpenAI API]
   S6 -.-> E[SMTP or Resend]
   LNK["Link service<br/>confirm, feedback, mute, unsubscribe"] --> DB
@@ -122,8 +122,8 @@ recipient is the owner, who also gets system emails such as the monthly budget w
 
 **Sources.** Discovery proposes sources; you can also add a URL yourself (a feed, a page,
 or a Greenhouse or Lever board). Job boards report roles opened and closed, with notes on a
-hiring spike or a first role in a new country. Google News results are kept only when they
-name the competitor or its domain.
+hiring spike or a first role in a new country. A Google News search is proposed only when
+Google's robots.txt allows it; it currently does not, so Radar has no news source by default.
 
 ## Commands
 

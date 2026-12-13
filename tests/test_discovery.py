@@ -219,6 +219,22 @@ def test_unreachable_site_still_gets_news(settings: Settings) -> None:
     assert any("Homepage not reachable" in n for n in result.notes)
 
 
+# news.google.com's real robots.txt, trimmed: /rss/search is not allowed.
+GOOGLE_NEWS_ROBOTS = (
+    "User-agent: *\nDisallow: /\nAllow: /$\nAllow: /home$\nAllow: /topics/\n"
+    "Allow: /publications/\nAllow: /stories/\n"
+)
+
+
+def test_news_search_not_proposed_when_robots_disallows(settings: Settings) -> None:
+    web = FakeWeb()
+    web.add("https://news.google.com/robots.txt", httpx.Response(200, text=GOOGLE_NEWS_ROBOTS))
+    result = run_discover(web, settings)
+    assert NEWS not in urls(result.proposals)
+    assert "No Google News search: news.google.com's robots.txt does not allow it" in result.notes
+    assert web.requested(NEWS) == 0  # never fetched, only its robots.txt
+
+
 # --- the agent -----------------------------------------------------------------------------
 
 
